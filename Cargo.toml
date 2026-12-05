@@ -1,0 +1,11 @@
+[package]
+name = "hackerprinter"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1"
+openssl = "0.10"
+serde_json = "1"
+tempfile = "3"
+zip = { version = "8", default-features = false, features = ["deflate-flate2-zlib-rs"] }
