@@ -96,7 +96,7 @@ impl Client {
             if kind == 0x90 {
                 ensure!(
                     body == [0, 1, 0],
-                    "printer refused the report subscription; check the selected printer in Bambu Studio"
+                    "printer refused the report subscription; check the serial in settings.yml"
                 );
                 break;
             }

@@ -3,14 +3,16 @@ mod lan;
 mod mqtt;
 mod project;
 mod status;
-mod studio;
+mod tui;
 
 use std::env;
-use std::path::Path;
+use std::io::{self, IsTerminal};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
+use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
 
 use lan::Printer;
@@ -18,10 +20,43 @@ use mqtt::Client;
 use project::Project;
 use status::Status;
 
-const USAGE: &str = "hackerprinter print <file.gcode>    Upload, start and follow a P1S job
-hackerprinter watch                 Follow the current job
+#[derive(Parser)]
+#[command(
+    version,
+    about = "Send G-code to your Bambu Lab P1S and follow the job"
+)]
+#[command(
+    after_help = "Set ip, serial, and access_code in settings.yml in the working directory. Ctrl-C detaches from the printer."
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
 
-Uses the P1S selected in Bambu Studio. Ctrl-C detaches from the printer.";
+#[derive(Subcommand)]
+enum Command {
+    /// Upload, start, and follow a P1S job
+    Print {
+        /// G-code already sliced for the P1S
+        #[arg(value_name = "file.gcode")]
+        file: PathBuf,
+    },
+    /// Follow the current job
+    Watch,
+}
+
+enum Update {
+    Packaging,
+    Connecting,
+    Uploading(String),
+    Transfer { sent: u64, total: u64 },
+    Starting(String),
+    Reconnecting(String),
+    Reconnected,
+    Status(Status),
+}
+
+type Report<'a> = dyn FnMut(Update) -> Result<()> + 'a;
 
 fn snapshot(printer: &Printer) -> Result<(Client, Status)> {
     let mut client = Client::connect(printer)?;
@@ -47,15 +82,22 @@ fn snapshot(printer: &Printer) -> Result<(Client, Status)> {
             }
         }
     }
-    bail!("printer sent no current state; check the serial number and LAN settings")
+    bail!(
+        "printer sent no current state; check the serial in settings.yml and the printer's LAN settings"
+    )
 }
 
-fn reconnect(printer: &Printer) -> Result<(Client, Status)> {
+fn reconnect(printer: &Printer, report: &mut Report<'_>) -> Result<(Client, Status)> {
     for attempt in 1..=3 {
         std::thread::sleep(Duration::from_secs(attempt));
         match snapshot(printer) {
-            Ok(connection) => return Ok(connection),
-            Err(e) if attempt < 3 => eprintln!("Could not reattach: {e:#}"),
+            Ok(connection) => {
+                report(Update::Reconnected)?;
+                return Ok(connection);
+            }
+            Err(e) if attempt < 3 => {
+                report(Update::Reconnecting(format!("Could not reattach: {e:#}")))?;
+            }
             Err(e) => return Err(e.context("lost contact; print outcome unknown")),
         }
     }
@@ -95,13 +137,14 @@ fn follow(
     mut client: Client,
     mut status: Status,
     start: Option<Start>,
+    report: &mut Report<'_>,
 ) -> Result<()> {
     let mut expected = start
         .as_ref()
         .map(|s| s.name.clone())
         .unwrap_or_else(|| status.job().to_owned());
     let mut attached = start.is_none();
-    let mut last_line = String::new();
+    let mut last_status = None;
     loop {
         if !attached && status.matches(&expected) && (status.active() || status.terminal()) {
             attached = true;
@@ -116,10 +159,9 @@ fn follow(
                     status.job()
                 );
             }
-            let line = status.to_string();
-            if line != last_line {
-                println!("{line}");
-                last_line = line;
+            if last_status.as_ref() != Some(&status) {
+                report(Update::Status(status.clone()))?;
+                last_status = Some(status.clone());
             }
             match status.state.as_str() {
                 "FINISH" => return Ok(()),
@@ -131,7 +173,7 @@ fn follow(
         if let Some(s) = &start {
             ensure!(
                 attached || Instant::now() < s.deadline,
-                "printer did not confirm {} started; outcome unknown. Check the printer or run hackerprinter watch",
+                "printer did not confirm {} started; outcome unknown. Check the printer or run atom_slicer watch",
                 s.name
             );
         }
@@ -146,8 +188,10 @@ fn follow(
             }
             Ok(None) => (),
             Err(e) => {
-                eprintln!("Lost the report connection ({e:#}). Reattaching...");
-                (client, status) = reconnect(printer)?;
+                report(Update::Reconnecting(format!(
+                    "Lost the report connection ({e:#}). Reattaching..."
+                )))?;
+                (client, status) = reconnect(printer, report)?;
                 // Only the new snapshot can identify what ran while we were
                 // disconnected. A terminal state alone could be another job.
                 if attached {
@@ -161,13 +205,18 @@ fn follow(
     }
 }
 
-fn print_job(path: &Path) -> Result<()> {
+fn print_job(path: &Path, report: &mut Report<'_>) -> Result<()> {
+    report(Update::Packaging)?;
     let mut project = Project::wrap(path)?;
+    report(Update::Connecting)?;
     let printer = Printer::configured()?;
     let (_, before) = snapshot(&printer)?;
     ensure!(before.available(), "printer busy: {before}");
-    eprintln!("Uploading {}", project.name);
-    ftps::upload(&printer, &mut project).context("upload failed before print start")?;
+    report(Update::Uploading(project.name.clone()))?;
+    ftps::upload(&printer, &mut project, |sent, total| {
+        report(Update::Transfer { sent, total })
+    })
+    .context("upload failed before print start")?;
     drop(project.file);
 
     // A long transfer can outlive both our first snapshot and an MQTT
@@ -187,7 +236,7 @@ fn print_job(path: &Path) -> Result<()> {
         "use_ams": false, "timelapse": false, "bed_leveling": true,
         "flow_cali": false, "vibration_cali": false, "layer_inspect": false,
     }});
-    eprintln!("Starting {}", project.name);
+    report(Update::Starting(project.name.clone()))?;
     let start = Start {
         name: project.name,
         sequence,
@@ -198,39 +247,73 @@ fn print_job(path: &Path) -> Result<()> {
     let status = match client.publish(&command) {
         Ok(()) => Status::default(),
         Err(e) => {
-            eprintln!("Start delivery uncertain ({e:#}). Checking the printer...");
-            let connection = reconnect(&printer)?;
+            report(Update::Reconnecting(format!(
+                "Start delivery uncertain ({e:#}). Checking the printer..."
+            )))?;
+            let connection = reconnect(&printer, report)?;
             client = connection.0;
             connection.1
         }
     };
-    follow(&printer, client, status, Some(start))
+    follow(&printer, client, status, Some(start), report)
 }
 
-fn run() -> Result<()> {
-    let args: Vec<_> = env::args_os().skip(1).collect();
-    match args.as_slice() {
-        [flag] if flag == "--help" || flag == "-h" => {
-            println!("{USAGE}");
-            Ok(())
-        }
-        [cmd, file] if cmd == "print" => print_job(Path::new(file)),
-        [cmd] if cmd == "watch" => {
-            let printer = Printer::configured()?;
-            let (client, status) = snapshot(&printer)?;
-            if status.state == "IDLE" {
-                println!("IDLE");
-                return Ok(());
-            }
-            follow(&printer, client, status, None)
-        }
-        _ => bail!("{USAGE}"),
+fn run_job(file: Option<&Path>, report: &mut Report<'_>) -> Result<()> {
+    if let Some(path) = file {
+        return print_job(path, report);
     }
+    report(Update::Connecting)?;
+    let printer = Printer::configured()?;
+    let (client, status) = snapshot(&printer)?;
+    if status.state == "IDLE" {
+        return report(Update::Status(status));
+    }
+    follow(&printer, client, status, None, report)
+}
+
+fn run() -> Result<ExitCode> {
+    let file = match Cli::parse().command {
+        Command::Print { file } => Some(file),
+        Command::Watch => None,
+    };
+    if io::stdin().is_terminal()
+        && io::stdout().is_terminal()
+        && io::stderr().is_terminal()
+        && env::var_os("TERM").is_none_or(|term| term != "dumb")
+    {
+        return tui::run(file);
+    }
+
+    let mut last_line = String::new();
+    run_job(file.as_deref(), &mut |update| {
+        match update {
+            Update::Uploading(name) => eprintln!("Uploading {name}"),
+            Update::Starting(name) => eprintln!("Starting {name}"),
+            Update::Reconnecting(message) => eprintln!("{message}"),
+            Update::Status(status) => {
+                let line = if status.state == "IDLE" && file.is_none() && last_line.is_empty() {
+                    "IDLE".to_owned()
+                } else {
+                    status.to_string()
+                };
+                if line != last_line {
+                    println!("{line}");
+                    last_line = line;
+                }
+            }
+            Update::Packaging
+            | Update::Connecting
+            | Update::Transfer { .. }
+            | Update::Reconnected => (),
+        }
+        Ok(())
+    })?;
+    Ok(ExitCode::SUCCESS)
 }
 
 fn main() -> ExitCode {
     match run() {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(e) => {
             eprintln!("{e:#}");
             ExitCode::FAILURE

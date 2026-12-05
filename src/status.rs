@@ -2,16 +2,16 @@ use std::fmt::{self, Display};
 
 use serde_json::Value;
 
-#[derive(Default)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct Status {
     pub state: String,
     name: String,
     file: String,
-    percent: Option<u64>,
-    layer: Option<u64>,
-    layers: Option<u64>,
-    remaining: Option<u64>,
-    error: Option<u64>,
+    pub percent: Option<u64>,
+    pub layer: Option<u64>,
+    pub layers: Option<u64>,
+    pub remaining: Option<u64>,
+    pub error: Option<u64>,
 }
 
 impl Status {

@@ -1,11 +1,15 @@
 [package]
-name = "hackerprinter"
+name = "atom_slicer"
 version = "0.1.0"
 edition = "2024"
 
 [dependencies]
 anyhow = "1"
+clap = { version = "4", features = ["derive"] }
 openssl = "0.10"
+ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+serde_yaml_ng = "0.10"
 tempfile = "3"
 zip = { version = "8", default-features = false, features = ["deflate-flate2-zlib-rs"] }

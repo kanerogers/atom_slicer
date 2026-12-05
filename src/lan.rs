@@ -1,13 +1,21 @@
-use std::env;
+use std::fs::File;
 use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use openssl::ssl::{SslConnector, SslMethod, SslStream};
 use openssl::x509::X509;
+use serde::Deserialize;
 
 pub type Stream = SslStream<TcpStream>;
 const TIMEOUT: Duration = Duration::from_secs(15);
+
+#[derive(Deserialize)]
+struct Settings {
+    ip: IpAddr,
+    serial: String,
+    access_code: String,
+}
 
 pub struct Printer {
     ip: IpAddr,
@@ -18,14 +26,13 @@ pub struct Printer {
 
 impl Printer {
     pub fn configured() -> Result<Self> {
-        let (ip, serial, code) = match (
-            env::var("P1S_IP"),
-            env::var("P1S_SERIAL"),
-            env::var("P1S_ACCESS_CODE"),
-        ) {
-            (Ok(ip), Ok(serial), Ok(code)) => (ip.parse().context("invalid P1S_IP")?, serial, code),
-            _ => crate::studio::selected_printer()?,
-        };
+        let file =
+            File::open("settings.yml").context("open settings.yml in the working directory")?;
+        let Settings {
+            ip,
+            serial,
+            access_code: code,
+        } = serde_yaml_ng::from_reader(file).context("read settings.yml")?;
         ensure!(
             !serial.is_empty() && serial.bytes().all(|b| b.is_ascii_alphanumeric()),
             "invalid printer serial number"

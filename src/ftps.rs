@@ -1,4 +1,5 @@
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 
@@ -63,7 +64,11 @@ fn passive_port(reply: &str) -> Result<u16> {
     Ok(u16::from_be_bytes([hi, lo]))
 }
 
-pub fn upload(printer: &Printer, project: &mut Project) -> Result<()> {
+pub fn upload(
+    printer: &Printer,
+    project: &mut Project,
+    mut progress: impl FnMut(u64, u64) -> Result<()>,
+) -> Result<()> {
     let mut control = Control(BufReader::new(printer.tls(printer.tcp(990)?, None)?));
     control.expect(&[220])?;
     control.send("USER bblp")?;
@@ -81,7 +86,26 @@ pub fn upload(printer: &Printer, project: &mut Project) -> Result<()> {
     let data = printer.tcp(passive_port(&addr)?)?;
     control.command(&format!("STOR {}", project.name), &[125, 150])?;
     let mut data = printer.tls(data, Some(control.0.get_ref()))?;
-    let sent = io::copy(&mut project.file, &mut data)?;
+    let total = project.file.metadata()?.len();
+    let mut sent = 0;
+    let mut last_report = Instant::now();
+    let mut buffer = [0; 64 * 1024];
+    progress(sent, total)?;
+    loop {
+        let n = match project.file.read(&mut buffer) {
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        if n == 0 {
+            break;
+        }
+        data.write_all(&buffer[..n])?;
+        sent += n as u64;
+        if sent == total || last_report.elapsed() >= Duration::from_millis(100) {
+            progress(sent, total)?;
+            last_report = Instant::now();
+        }
+    }
     // Send the TLS end-of-stream once. The P1S signals completion on the
     // control channel and may never return a close_notify on the data socket.
     data.shutdown()?;
