@@ -3,8 +3,6 @@ use std::io::{Cursor, Read, Seek, Write};
 use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
-use openssl::hash::{Hasher, MessageDigest};
-use openssl::rand::rand_bytes;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
@@ -36,7 +34,7 @@ impl Project {
         }
         let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
         out.start_file(PLATE, options.large_file(meta.len() >= u32::MAX as u64))?;
-        let mut md5 = Hasher::new(MessageDigest::md5())?;
+        let mut md5 = md5::Context::new();
         let mut buf = [0; 64 * 1024];
         loop {
             let n = input.read(&mut buf)?;
@@ -44,34 +42,36 @@ impl Project {
                 break;
             }
             out.write_all(&buf[..n])?;
-            md5.update(&buf[..n])?;
+            md5.consume(&buf[..n]);
         }
         out.start_file(format!("{PLATE}.md5"), options)?;
-        for b in md5.finish()?.iter() {
-            write!(out, "{b:02X}")?;
-        }
+        write!(out, "{:X}", md5.finalize())?;
         let mut file = out.finish()?;
         file.rewind()?;
 
         // The remote filename doubles as the identity in subsequent reports.
         // Two submissions of the same local file must have distinct names.
-        let stem: String = path
-            .file_stem()
-            .context("missing filename")?
-            .to_string_lossy()
-            .chars()
-            .take(48)
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '-' {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect();
-        let mut nonce = [0; 8];
-        rand_bytes(&mut nonce)?;
-        let name = format!("{stem}-{:016x}.gcode.3mf", u64::from_be_bytes(nonce));
-        Ok(Self { file, name })
+        Ok(Self {
+            file,
+            name: remote_filename(path)?,
+        })
     }
+}
+
+fn remote_filename(path: &Path) -> Result<String> {
+    let stem: String = path
+        .file_stem()
+        .context("missing filename")?
+        .to_string_lossy()
+        .chars()
+        .take(48)
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    Ok(format!("{stem}-{:016x}.gcode.3mf", getrandom::u64()?))
 }

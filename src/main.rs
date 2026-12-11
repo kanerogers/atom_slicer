@@ -226,9 +226,7 @@ fn print_job(path: &Path, report: &mut Report<'_>) -> Result<()> {
         current.available(),
         "file uploaded, but printer is now busy: {current}"
     );
-    let mut random = [0; 4];
-    openssl::rand::rand_bytes(&mut random)?;
-    let sequence = (1 + u32::from_be_bytes(random) % 2_000_000_000).to_string();
+    let sequence = (1 + getrandom::u32()? % 2_000_000_000).to_string();
     let command = json!({"print": {
         "command": "project_file", "sequence_id": sequence, "param": project::PLATE,
         "url": format!("ftp://{}", project.name), "subtask_name": project.name,

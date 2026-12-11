@@ -6,10 +6,14 @@ edition = "2024"
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
-openssl = "0.10"
+getrandom = { version = "0.4", features = ["std"] }
+md5 = "0.8"
 ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
+rustls = "0.23"
+rustls-webpki = "0.103"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml_ng = "0.10"
 tempfile = "3"
+x509-parser = { version = "0.18", features = ["verify-aws"] }
 zip = { version = "8", default-features = false, features = ["deflate-flate2-zlib-rs"] }

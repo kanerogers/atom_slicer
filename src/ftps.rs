@@ -67,9 +67,10 @@ fn passive_port(reply: &str) -> Result<u16> {
 pub fn upload(
     printer: &Printer,
     project: &mut Project,
-    mut progress: impl FnMut(u64, u64) -> Result<()>,
+    progress: impl FnMut(u64, u64) -> Result<()>,
 ) -> Result<()> {
-    let mut control = Control(BufReader::new(printer.tls(printer.tcp(990)?, None)?));
+    let tls = printer.tls_config();
+    let mut control = Control(BufReader::new(printer.tls(printer.tcp(990)?, &tls)?));
     control.expect(&[220])?;
     control.send("USER bblp")?;
     match control.reply()? {
@@ -85,7 +86,23 @@ pub fn upload(
     let addr = control.command("PASV", &[227])?;
     let data = printer.tcp(passive_port(&addr)?)?;
     control.command(&format!("STOR {}", project.name), &[125, 150])?;
-    let mut data = printer.tls(data, Some(control.0.get_ref()))?;
+    let data = printer.tls(data, &tls)?;
+    let sent = send_project(data, project, progress)?;
+    control.expect(&[226, 250])?;
+    let reply = control.command(&format!("SIZE {}", project.name), &[213])?;
+    let size: u64 = reply[3..].trim().parse().context("invalid FTPS SIZE")?;
+    ensure!(
+        size == sent && sent == project.file.metadata()?.len(),
+        "upload size mismatch (sent {sent}, printer has {size})"
+    );
+    Ok(())
+}
+
+fn send_project(
+    mut data: Stream,
+    project: &mut Project,
+    mut progress: impl FnMut(u64, u64) -> Result<()>,
+) -> Result<u64> {
     let total = project.file.metadata()?.len();
     let mut sent = 0;
     let mut last_report = Instant::now();
@@ -108,14 +125,7 @@ pub fn upload(
     }
     // Send the TLS end-of-stream once. The P1S signals completion on the
     // control channel and may never return a close_notify on the data socket.
-    data.shutdown()?;
-    drop(data);
-    control.expect(&[226, 250])?;
-    let reply = control.command(&format!("SIZE {}", project.name), &[213])?;
-    let size: u64 = reply[3..].trim().parse().context("invalid FTPS SIZE")?;
-    ensure!(
-        size == sent && sent == project.file.metadata()?.len(),
-        "upload size mismatch (sent {sent}, printer has {size})"
-    );
-    Ok(())
+    data.conn.send_close_notify();
+    data.flush()?;
+    Ok(sent)
 }

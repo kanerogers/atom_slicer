@@ -69,15 +69,10 @@ pub struct Client {
 
 impl Client {
     pub fn connect(printer: &Printer) -> Result<Self> {
-        let mut stream = printer.tls(printer.tcp(8883)?, None)?;
+        let mut stream = printer.tls(printer.tcp(8883)?, &printer.tls_config())?;
         let mut connect = vec![0, 4, b'M', b'Q', b'T', b'T', 4, 0xc2];
         connect.extend_from_slice(&KEEP_ALIVE.to_be_bytes());
-        let mut nonce = [0; 8];
-        openssl::rand::rand_bytes(&mut nonce)?;
-        put_string(
-            &mut connect,
-            &format!("atom-{:016x}", u64::from_be_bytes(nonce)),
-        )?;
+        put_string(&mut connect, &format!("atom-{:016x}", getrandom::u64()?))?;
         put_string(&mut connect, "bblp")?;
         put_string(&mut connect, &printer.code)?;
         send(&mut stream, 0x10, &connect)?;
