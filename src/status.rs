@@ -12,6 +12,10 @@ pub struct Status {
     pub layers: Option<u64>,
     pub remaining: Option<u64>,
     pub error: Option<u64>,
+    pub nozzle_temp: Option<i32>,
+    pub nozzle_target: Option<i32>,
+    pub bed_temp: Option<i32>,
+    pub bed_target: Option<i32>,
 }
 
 impl Status {
@@ -41,6 +45,20 @@ impl Status {
         ] {
             if let Some(value) = print.get(key) {
                 *field = value.as_u64().or_else(|| value.as_str()?.parse().ok());
+            }
+        }
+        for (key, field) in [
+            ("nozzle_temper", &mut self.nozzle_temp),
+            ("nozzle_target_temper", &mut self.nozzle_target),
+            ("bed_temper", &mut self.bed_temp),
+            ("bed_target_temper", &mut self.bed_target),
+        ] {
+            if let Some(value) = print.get(key) {
+                *field = value
+                    .as_f64()
+                    .or_else(|| value.as_str()?.parse::<f64>().ok())
+                    .filter(|t| t.is_finite())
+                    .map(|t| t.round() as i32);
             }
         }
     }

@@ -16,6 +16,14 @@ pub struct Project {
 
 impl Project {
     pub fn wrap(path: &Path) -> Result<Self> {
+        if path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("stl"))
+        {
+            anyhow::bail!(
+                "cannot print an unsliced .stl yet — inspect it with `atom_slicer preview`, or slice it to .gcode first"
+            );
+        }
         ensure!(
             path.extension()
                 .is_some_and(|e| e.eq_ignore_ascii_case("gcode")),

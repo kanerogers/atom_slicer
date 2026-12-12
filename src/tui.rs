@@ -14,16 +14,11 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, LineGauge, Padding};
 use ratatui::{Frame, Terminal, TerminalOptions, Viewport};
 
+use crate::theme::{
+    AMBER, ATOM_GLYPH, BORDER, CORAL, CYAN, DIM, MINT, MUTED, PANEL, RED, TEXT, format_bytes,
+    orbit, pulse, spinner,
+};
 use crate::{Status, Update, run_job};
-
-const PANEL: Color = Color::Rgb(20, 26, 34);
-const BORDER: Color = Color::Rgb(57, 74, 91);
-const TEXT: Color = Color::Rgb(226, 235, 244);
-const MUTED: Color = Color::Rgb(148, 168, 190);
-const CYAN: Color = Color::Rgb(102, 230, 252);
-const MINT: Color = Color::Rgb(115, 236, 178);
-const AMBER: Color = Color::Rgb(255, 208, 119);
-const RED: Color = Color::Rgb(255, 135, 139);
 
 struct RawMode;
 
@@ -104,6 +99,7 @@ struct Screen {
     transfer: Option<(u64, u64)>,
     reconnecting: Option<String>,
     outcome: Outcome,
+    tick: u64,
 }
 
 impl Screen {
@@ -124,6 +120,7 @@ impl Screen {
             transfer: None,
             reconnecting: None,
             outcome: Outcome::Pending,
+            tick: 0,
         }
     }
 
@@ -145,9 +142,6 @@ impl Screen {
                     Err(TryRecvError::Disconnected) => bail!("printer worker stopped unexpectedly"),
                 }
             }
-            if redraw {
-                terminal.draw(|frame| self.draw(frame))?;
-            }
             if event::poll(Duration::from_millis(75))? {
                 match event::read()? {
                     Event::Key(key)
@@ -158,10 +152,16 @@ impl Screen {
                         return Ok(None);
                     }
                     Event::Resize(_, _) => {
-                        terminal.draw(|frame| self.draw(frame))?;
+                        redraw = true;
                     }
                     _ => (),
                 }
+            } else {
+                self.tick = self.tick.wrapping_add(1);
+                redraw = true;
+            }
+            if redraw {
+                terminal.draw(|frame| self.draw(frame))?;
             }
         }
     }
@@ -180,6 +180,10 @@ impl Screen {
                 self.status = status;
             }
         }
+    }
+
+    fn is_live(&self) -> bool {
+        self.outcome == Outcome::Pending && self.status.state != "IDLE"
     }
 
     fn state(&self) -> (&str, Color) {
@@ -213,6 +217,21 @@ impl Screen {
         }
     }
 
+    fn border_color(&self, state_color: Color) -> Color {
+        if self.outcome == Outcome::Done && self.status.state == "FINISH" {
+            MINT
+        } else if self.outcome == Outcome::Failed {
+            RED
+        } else if self.reconnecting.is_some() || self.status.state == "PAUSE" {
+            AMBER
+        } else if self.outcome == Outcome::Detached {
+            DIM
+        } else {
+            let _ = state_color;
+            BORDER
+        }
+    }
+
     fn draw(&self, frame: &mut Frame<'_>) {
         let mut area = frame.area();
         if area.is_empty() {
@@ -230,7 +249,12 @@ impl Screen {
         } else {
             "watch"
         };
-        let brand = format!(" atom_slicer / {mode} ");
+        let glyph = if self.is_live() {
+            orbit(self.tick)
+        } else {
+            ATOM_GLYPH
+        };
+        let brand = format!(" {glyph} atom_slicer · {mode} ");
         let job = self.file.as_deref().unwrap_or_else(|| self.status.job());
         let job = if self.status.state == "IDLE" { "" } else { job };
         if area.height < 9 || area.width < 36 {
@@ -250,69 +274,156 @@ impl Screen {
 
         let mut card = Block::bordered()
             .border_type(BorderType::Rounded)
-            .border_style(BORDER)
+            .border_style(self.border_color(color))
             .style(Style::new().fg(TEXT).bg(PANEL))
             .title(brand.fg(CYAN).bold())
             .padding(Padding::horizontal(2));
         if area.width >= 44 {
-            card = card.title(Line::from(" Bambu Lab P1S ".fg(MUTED)).right_aligned());
+            let (dot, dot_color) = match self.outcome {
+                Outcome::Done if self.status.state == "IDLE" => ("○", MUTED),
+                Outcome::Done => ("✦", MINT),
+                Outcome::Failed => ("✕", RED),
+                Outcome::Detached => ("◌", MUTED),
+                Outcome::Pending if self.reconnecting.is_some() => (pulse(self.tick), AMBER),
+                Outcome::Pending => (pulse(self.tick), color),
+            };
+            card = card.title(
+                Line::from(vec![
+                    " Bambu Lab P1S ".fg(MUTED),
+                    format!("{dot} ").fg(dot_color),
+                ])
+                .right_aligned(),
+            );
         }
         let body = card.inner(area);
         frame.render_widget(card, area);
 
         let [job_row, _, gauge, metrics, steps, detail, foot] =
             Layout::vertical([Constraint::Length(1); 7]).areas(body);
-        let badge = format!(" {state} ");
-        let [job_area, badge_area] = Layout::horizontal([
-            Constraint::Min(0),
-            Constraint::Length(badge.len().min(22) as u16),
-        ])
-        .areas(job_row);
-        frame.render_widget(Line::from(job.bold()), job_area);
+        let badge = if self.is_live() {
+            format!(" {} {state} ", spinner(self.tick))
+        } else if self.outcome == Outcome::Done && self.status.state == "FINISH" {
+            format!(" ✦ {state} ")
+        } else {
+            format!(" {state} ")
+        };
+        let badge_width = badge.chars().count().min(24) as u16;
+        let [job_area, badge_area] =
+            Layout::horizontal([Constraint::Min(0), Constraint::Length(badge_width)])
+                .areas(job_row);
+        let job_line = if job.is_empty() && self.status.state == "IDLE" {
+            Line::from("No active print".fg(MUTED))
+        } else {
+            Line::from(job.bold())
+        };
+        frame.render_widget(job_line, job_area);
         frame.render_widget(Line::from(badge.fg(PANEL).bg(color).bold()), badge_area);
 
         self.draw_progress(frame, gauge, color);
         frame.render_widget(Line::from(self.metrics()), metrics);
         if self.file.is_some() {
             frame.render_widget(self.steps(color), steps);
+        } else if self.status.state == "IDLE" {
+            frame.render_widget(Line::from("CONJURE ATOMS FROM BYTES".fg(DIM)), steps);
         }
-        let hint = match (self.phase, self.outcome == Outcome::Pending) {
-            (Phase::Connect, true) if self.file.is_some() => "Checking printer availability",
-            (Phase::Connect, true) => "Requesting the current job",
-            (Phase::Start, true) => "Waiting for the printer to report this job",
-            (Phase::Upload, true) if self.transfer.is_some_and(|(sent, total)| sent == total) => {
-                "Verifying the upload and checking printer availability"
-            }
-            _ => "",
-        };
-        frame.render_widget(
-            Line::from(self.reconnecting.as_deref().unwrap_or(hint).fg(MUTED)),
-            detail,
-        );
+
+        let (hint_text, hint_color) = self.detail_message();
+        frame.render_widget(Line::from(hint_text.fg(hint_color)), detail);
+
         if self.outcome == Outcome::Pending {
-            frame.render_widget(Line::from("Ctrl-C  detach".fg(MUTED)).right_aligned(), foot);
+            frame.render_widget(
+                Line::from(vec!["Ctrl-C".fg(CYAN), "  detach".fg(MUTED)]).right_aligned(),
+                foot,
+            );
         }
     }
 
+    fn detail_message(&self) -> (&str, Color) {
+        if let Some(msg) = self.reconnecting.as_deref() {
+            return (msg, AMBER);
+        }
+        match self.outcome {
+            Outcome::Detached => return ("Detached — the P1S keeps humming on its own.", MUTED),
+            Outcome::Done if self.status.state == "FINISH" => {
+                return ("✦ Atoms conjured successfully!", MINT);
+            }
+            Outcome::Done if self.status.state == "IDLE" => {
+                return (
+                    "Plate is cool and quiet. Ready to conjure something new.",
+                    MUTED,
+                );
+            }
+            Outcome::Failed => return ("", RED),
+            Outcome::Done => return ("", MUTED),
+            Outcome::Pending => (),
+        }
+        let msg = match self.phase {
+            Phase::Package => "Sealing toolpaths into a P1S-ready 3MF…",
+            Phase::Connect if self.file.is_some() => "Knocking on the P1S & checking the plate…",
+            Phase::Connect => "Tuning into the P1S telemetry stream…",
+            Phase::Upload
+                if self
+                    .transfer
+                    .is_some_and(|(sent, total)| total > 0 && sent == total) =>
+            {
+                "Verifying upload & build plate clearance…"
+            }
+            Phase::Upload => "Beaming bytes across FTPS…",
+            Phase::Start => "Handing the baton to the P1S…",
+            Phase::Follow => match self.status.state.as_str() {
+                "PREPARE" => "Heating up & probing the plate — atoms imminent…",
+                "PAUSE" => "Holding the nozzle — awaiting your signal",
+                "RUNNING" => match (self.status.layer, self.status.percent) {
+                    (Some(0..=1), _) => "First layer — hold your breath…",
+                    (_, Some(p)) if p >= 85 => "Home stretch — almost solid matter",
+                    (_, Some(p)) if p >= 25 => "Steadily turning filament into matter…",
+                    _ => "Conjuring atoms from bytes…",
+                },
+                "IDLE" => "Plate is cool and quiet. Ready to conjure something new.",
+                _ => "",
+            },
+        };
+        (msg, MUTED)
+    }
+
     fn draw_progress(&self, frame: &mut Frame<'_>, area: Rect, color: Color) {
-        let Some((amount, total)) = self.progress() else {
+        if let Some((amount, total)) = self.progress() {
+            let label = if self.phase == Phase::Upload {
+                format!("{} / {}", format_bytes(amount), format_bytes(total))
+            } else {
+                format!("{amount:>3}%")
+            };
+            frame.render_widget(
+                LineGauge::default()
+                    .label(label.fg(color).bold())
+                    .ratio(amount.min(total) as f64 / total as f64)
+                    .filled_symbol("━")
+                    .unfilled_symbol("┄")
+                    .filled_style(color)
+                    .unfilled_style(BORDER),
+                area,
+            );
             return;
-        };
-        let label = if self.phase == Phase::Upload {
-            format!("{} / {}", bytes(amount), bytes(total))
-        } else {
-            format!("{amount:>3}%")
-        };
-        frame.render_widget(
-            LineGauge::default()
-                .label(label.fg(color).bold())
-                .ratio(amount.min(total) as f64 / total as f64)
-                .filled_symbol("━")
-                .unfilled_symbol("┄")
-                .filled_style(color)
-                .unfilled_style(BORDER),
-            area,
-        );
+        }
+        if self.is_live() && area.width >= 10 {
+            self.draw_activity_bar(frame, area, color);
+        }
+    }
+
+    fn draw_activity_bar(&self, frame: &mut Frame<'_>, area: Rect, color: Color) {
+        let width = area.width as usize;
+        let pulse_len = (width / 5).clamp(4, 10);
+        let travel = width.saturating_sub(pulse_len).max(1);
+        let period = travel * 2;
+        let pos = (self.tick as usize) % period;
+        let start = if pos <= travel { pos } else { period - pos };
+        let end = (start + pulse_len).min(width);
+        let spans = vec![
+            "┄".repeat(start).fg(BORDER),
+            "━".repeat(end.saturating_sub(start)).fg(color),
+            "┄".repeat(width.saturating_sub(end)).fg(BORDER),
+        ];
+        frame.render_widget(Line::from(spans), area);
     }
 
     fn progress(&self) -> Option<(u64, u64)> {
@@ -347,6 +458,30 @@ impl Screen {
                 };
                 metrics.extend([time.into(), " left".fg(MUTED)]);
             }
+            if let Some(noz) = self.status.nozzle_temp {
+                if !metrics.is_empty() {
+                    metrics.push("   ·   ".fg(MUTED));
+                }
+                metrics.push("Noz ".fg(MUTED));
+                let temp_color = if noz >= 150 { CORAL } else { TEXT };
+                let label = match self.status.nozzle_target.filter(|&t| t > 0) {
+                    Some(t) => format!("{noz}°/{t}°"),
+                    None => format!("{noz}°"),
+                };
+                metrics.push(label.fg(temp_color));
+            }
+            if let Some(bed) = self.status.bed_temp {
+                if !metrics.is_empty() {
+                    metrics.push("  ".into());
+                }
+                metrics.push("Bed ".fg(MUTED));
+                let temp_color = if bed >= 45 { AMBER } else { TEXT };
+                let label = match self.status.bed_target.filter(|&t| t > 0) {
+                    Some(t) => format!("{bed}°/{t}°"),
+                    None => format!("{bed}°"),
+                };
+                metrics.push(label.fg(temp_color));
+            }
             if let Some(error) = self.status.error.filter(|n| *n != 0) {
                 if !metrics.is_empty() {
                     metrics.push("   ·   ".fg(MUTED));
@@ -371,26 +506,87 @@ impl Screen {
             (Phase::Follow, "Print"),
         ] {
             if !spans.is_empty() {
-                spans.push(" ─ ".fg(BORDER));
+                spans.push(" ── ".fg(BORDER));
             }
-            spans.push(if phase < current || self.outcome == Outcome::Done {
-                name.fg(MINT)
+            if phase < current || self.outcome == Outcome::Done {
+                spans.push("✓ ".fg(MINT));
+                spans.push(name.fg(MINT));
             } else if phase == current {
-                name.fg(color).bold()
+                let icon = if self.outcome == Outcome::Pending {
+                    spinner(self.tick)
+                } else if self.outcome == Outcome::Failed {
+                    "✕"
+                } else {
+                    "◌"
+                };
+                spans.push(format!("{icon} ").fg(color).bold());
+                spans.push(name.fg(color).bold());
             } else {
-                name.fg(MUTED)
-            });
+                spans.push("○ ".fg(DIM));
+                spans.push(name.fg(MUTED));
+            }
         }
         Line::from(spans)
     }
 }
 
-fn bytes(n: u64) -> String {
-    if n >= 1 << 20 {
-        format!("{:.1} MiB", n as f64 / f64::from(1 << 20))
-    } else if n >= 1 << 10 {
-        format!("{:.1} KiB", n as f64 / f64::from(1 << 10))
-    } else {
-        format!("{n} B")
+#[cfg(test)]
+mod tests {
+    use ratatui::backend::TestBackend;
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn inline_tui_renders_all_phases_and_narrow_viewports() {
+        let mut screen = Screen::new(Some(Path::new("benchy.gcode")));
+        for (w, h) in [(100, 11), (60, 11), (32, 4)] {
+            let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+            term.draw(|f| screen.draw(f)).unwrap();
+        }
+
+        let mut status = Status::default();
+        status.update(&json!({
+            "gcode_state": "RUNNING",
+            "subtask_name": "benchy",
+            "mc_percent": 42,
+            "layer_num": 12,
+            "total_layer_num": 60,
+            "mc_remaining_time": 18,
+            "nozzle_temper": 219.6,
+            "nozzle_target_temper": 220.0,
+            "bed_temper": 55.1,
+            "bed_target_temper": 55.0
+        }));
+        screen.update(Update::Status(status));
+        screen.tick = 5;
+
+        let mut term = Terminal::new(TestBackend::new(96, 11)).unwrap();
+        term.draw(|f| screen.draw(f)).unwrap();
+        let text: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(text.contains("atom_slicer"));
+        assert!(text.contains("PRINTING"));
+        assert!(text.contains("Noz 220°/220°"));
+        assert!(text.contains("Bed 55°/55°"));
+        assert!(text.contains("12/60"));
+
+        screen.status.state = "FINISH".into();
+        screen.outcome = Outcome::Done;
+        term.draw(|f| screen.draw(f)).unwrap();
+        let done_text: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(done_text.contains("COMPLETE"));
+        assert!(done_text.contains("Atoms conjured successfully"));
     }
 }

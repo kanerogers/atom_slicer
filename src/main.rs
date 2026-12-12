@@ -1,9 +1,15 @@
 mod ftps;
+mod gcode;
+mod geom;
 mod lan;
 mod mqtt;
+mod preview;
 mod project;
 mod status;
+mod stl;
+mod theme;
 mod tui;
+mod viewer;
 
 use std::env;
 use std::io::{self, IsTerminal};
@@ -19,11 +25,12 @@ use lan::Printer;
 use mqtt::Client;
 use project::Project;
 use status::Status;
+use viewer::ViewPreset;
 
 #[derive(Parser)]
 #[command(
     version,
-    about = "Send G-code to your Bambu Lab P1S and follow the job"
+    about = "Conjure atoms from bytes — preview models, send G-code to your Bambu Lab P1S, and follow jobs"
 )]
 #[command(
     after_help = "Set ip, serial, and access_code in settings.yml in the working directory. Ctrl-C detaches from the printer."
@@ -35,6 +42,18 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Open a 3D GPU preview window for an STL mesh, G-code toolpath, or sliced 3MF
+    Preview {
+        /// STL mesh (.stl), G-code (.gcode), or sliced .3mf
+        #[arg(value_name = "FILE")]
+        file: PathBuf,
+        /// Initial camera angle
+        #[arg(long, value_enum, default_value_t = ViewPreset::Iso)]
+        view: ViewPreset,
+        /// Print file metrics without opening the 3D window
+        #[arg(long)]
+        summary: bool,
+    },
     /// Upload, start, and follow a P1S job
     Print {
         /// G-code already sliced for the P1S
@@ -271,6 +290,11 @@ fn run_job(file: Option<&Path>, report: &mut Report<'_>) -> Result<()> {
 
 fn run() -> Result<ExitCode> {
     let file = match Cli::parse().command {
+        Command::Preview {
+            file,
+            view,
+            summary,
+        } => return preview::run(&file, view, summary),
         Command::Print { file } => Some(file),
         Command::Watch => None,
     };
