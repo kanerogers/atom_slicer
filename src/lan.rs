@@ -1,9 +1,13 @@
+use std::env;
+use std::ffi::OsStr;
 use std::fs::File;
+use std::io;
 use std::net::{IpAddr, SocketAddr, TcpStream};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::client::{Resumption, verify_server_cert_signed_by_trust_anchor, verify_server_name};
 use rustls::crypto::{WebPkiSupportedAlgorithms, verify_tls13_signature_with_raw_key};
@@ -186,6 +190,68 @@ fn matches_printer_common_name(
         && common_name.is_some_and(|name| name.eq_ignore_ascii_case(serial.as_ref())))
 }
 
+const APP_DIR: &str = "atom_slicer";
+const SETTINGS_FILE: &str = "settings.yml";
+
+pub fn settings_path() -> Result<PathBuf> {
+    #[cfg(not(windows))]
+    {
+        resolve_settings_path(
+            env::var_os("XDG_CONFIG_HOME").as_deref(),
+            env::var_os("HOME").as_deref(),
+        )
+    }
+    #[cfg(windows)]
+    {
+        resolve_settings_path(
+            env::var_os("APPDATA").as_deref(),
+            env::var_os("USERPROFILE").as_deref(),
+        )
+    }
+}
+
+#[cfg(not(windows))]
+fn resolve_settings_path(
+    xdg_config_home: Option<&OsStr>,
+    home: Option<&OsStr>,
+) -> Result<PathBuf> {
+    if let Some(dir) = xdg_config_home
+        && Path::new(dir).is_absolute()
+    {
+        return Ok(PathBuf::from(dir).join(APP_DIR).join(SETTINGS_FILE));
+    }
+    if let Some(dir) = home
+        && !dir.is_empty()
+    {
+        return Ok(PathBuf::from(dir)
+            .join(".config")
+            .join(APP_DIR)
+            .join(SETTINGS_FILE));
+    }
+    bail!("could not locate user config directory: set XDG_CONFIG_HOME or HOME")
+}
+
+#[cfg(windows)]
+fn resolve_settings_path(
+    appdata: Option<&OsStr>,
+    userprofile: Option<&OsStr>,
+) -> Result<PathBuf> {
+    if let Some(dir) = appdata
+        && !dir.is_empty()
+    {
+        return Ok(PathBuf::from(dir).join(APP_DIR).join(SETTINGS_FILE));
+    }
+    if let Some(dir) = userprofile
+        && !dir.is_empty()
+    {
+        return Ok(PathBuf::from(dir)
+            .join(".config")
+            .join(APP_DIR)
+            .join(SETTINGS_FILE));
+    }
+    bail!("could not locate user config directory: set APPDATA or USERPROFILE")
+}
+
 #[derive(Deserialize)]
 struct Settings {
     ip: IpAddr,
@@ -197,18 +263,34 @@ pub struct Printer {
     ip: IpAddr,
     pub serial: String,
     pub code: String,
+    pub settings_path: PathBuf,
     tls: ClientConfig,
 }
 
 impl Printer {
     pub fn configured() -> Result<Self> {
-        let file =
-            File::open("settings.yml").context("open settings.yml in the working directory")?;
+        Self::from_file(settings_path()?)
+    }
+
+    fn from_file(path: PathBuf) -> Result<Self> {
+        let file = match File::open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Err(anyhow::Error::new(error).context(format!(
+                    "open {} (create it with ip, serial, and access_code)",
+                    path.display()
+                )));
+            }
+            Err(error) => {
+                return Err(anyhow::Error::new(error).context(format!("open {}", path.display())));
+            }
+        };
         let Settings {
             ip,
             serial,
             access_code: code,
-        } = serde_yaml_ng::from_reader(file).context("read settings.yml")?;
+        } = serde_yaml_ng::from_reader(file)
+            .with_context(|| format!("read {}", path.display()))?;
         ensure!(
             !serial.is_empty() && serial.bytes().all(|b| b.is_ascii_alphanumeric()),
             "invalid printer serial number"
@@ -237,6 +319,7 @@ impl Printer {
             ip,
             serial,
             code,
+            settings_path: path,
             tls,
         })
     }
@@ -265,5 +348,70 @@ impl Printer {
             .complete_io(&mut stream.sock)
             .context("printer TLS handshake")?;
         Ok(stream)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+
+    use super::*;
+
+    #[cfg(not(windows))]
+    #[test]
+    fn resolves_xdg_config_home_and_home_fallback() {
+        let xdg = resolve_settings_path(Some(OsStr::new("/tmp/xdg")), Some(OsStr::new("/home/u")))
+            .expect("xdg path");
+        assert_eq!(xdg, PathBuf::from("/tmp/xdg/atom_slicer/settings.yml"));
+
+        let fallback = resolve_settings_path(None, Some(OsStr::new("/home/u"))).expect("home path");
+        assert_eq!(
+            fallback,
+            PathBuf::from("/home/u/.config/atom_slicer/settings.yml")
+        );
+
+        let relative_xdg =
+            resolve_settings_path(Some(OsStr::new("relative/cfg")), Some(OsStr::new("/home/u")))
+                .expect("ignore relative XDG_CONFIG_HOME");
+        assert_eq!(
+            relative_xdg,
+            PathBuf::from("/home/u/.config/atom_slicer/settings.yml")
+        );
+
+        let empty_xdg = resolve_settings_path(Some(OsStr::new("")), Some(OsStr::new("/home/u")))
+            .expect("ignore empty XDG_CONFIG_HOME");
+        assert_eq!(
+            empty_xdg,
+            PathBuf::from("/home/u/.config/atom_slicer/settings.yml")
+        );
+
+        assert!(resolve_settings_path(None, None).is_err());
+        assert!(resolve_settings_path(Some(OsStr::new("rel")), Some(OsStr::new(""))).is_err());
+    }
+
+    #[test]
+    fn loads_printer_settings_from_explicit_path() {
+        let mut temp = tempfile::NamedTempFile::new().expect("temp file");
+        writeln!(
+            temp,
+            "ip: 192.168.1.50\nserial: 01P00A123456789\naccess_code: '12345678'"
+        )
+        .expect("write settings");
+        let path = temp.path().to_path_buf();
+        let printer = Printer::from_file(path.clone()).expect("load settings");
+        assert_eq!(printer.serial, "01P00A123456789");
+        assert_eq!(printer.code, "12345678");
+        assert_eq!(printer.settings_path, path);
+    }
+
+    #[test]
+    fn missing_settings_error_mentions_resolved_path() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let missing = dir.path().join("atom_slicer").join("settings.yml");
+        let err = Printer::from_file(missing.clone())
+            .err()
+            .expect("missing settings should fail");
+        let msg = format!("{err:#}");
+        assert!(msg.contains(&missing.display().to_string()), "{msg}");
     }
 }

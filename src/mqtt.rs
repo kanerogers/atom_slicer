@@ -91,7 +91,8 @@ impl Client {
             if kind == 0x90 {
                 ensure!(
                     body == [0, 1, 0],
-                    "printer refused the report subscription; check the serial in settings.yml"
+                    "printer refused the report subscription; check the serial in {}",
+                    printer.settings_path.display()
                 );
                 break;
             }

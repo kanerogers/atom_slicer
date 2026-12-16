@@ -33,7 +33,7 @@ use viewer::ViewPreset;
     about = "Conjure atoms from bytes — preview models, send G-code to your Bambu Lab P1S, and follow jobs"
 )]
 #[command(
-    after_help = "Set ip, serial, and access_code in settings.yml in the working directory. Ctrl-C detaches from the printer."
+    after_help = "Set ip, serial, and access_code in ~/.config/atom_slicer/settings.yml (or $XDG_CONFIG_HOME/atom_slicer/settings.yml). Ctrl-C detaches from the printer."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -102,7 +102,8 @@ fn snapshot(printer: &Printer) -> Result<(Client, Status)> {
         }
     }
     bail!(
-        "printer sent no current state; check the serial in settings.yml and the printer's LAN settings"
+        "printer sent no current state; check the serial in {} and the printer's LAN settings",
+        printer.settings_path.display()
     )
 }
 
