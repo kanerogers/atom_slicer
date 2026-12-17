@@ -1,0 +1,709 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+  <meta name="theme-color" content="#04070C">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="ATOM P1S">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" type="image/svg+xml" href="/icon.svg">
+  <link rel="apple-touch-icon" href="/icon.svg">
+  <title>ATOM // P1S HUD</title>
+  <link rel="stylesheet" href="/app.css">
+</head>
+<body data-state="CONNECTING">
+  <!-- Ambient reactive cosmic aura -->
+  <canvas id="aura-canvas" aria-hidden="true"></canvas>
+
+  <!-- Desktop QR Modal -->
+  <div class="qr-modal" id="qr-modal" hidden>
+    <div class="qr-modal-backdrop" id="qr-modal-backdrop"></div>
+    <div class="qr-modal-card">
+      <div class="card-head">
+        <div>
+          <div class="eyebrow">⚛ BEAM TO HANDHELD</div>
+          <div class="card-title">MOBILE HUD LINK</div>
+        </div>
+        <button class="mini-chip-btn" id="btn-qr-close" type="button">CLOSE</button>
+      </div>
+      <div class="qr-frame">
+        <canvas id="qr-canvas" width="200" height="200"></canvas>
+      </div>
+      <div id="beacon-urls" class="beacon-urls"></div>
+    </div>
+  </div>
+
+  <!-- App Shell -->
+  <div id="phone-shell" class="phone-shell">
+    <!-- Persistent Top Bar (Compact Mobile HUD / Precision Desktop Mission Header) -->
+    <header class="top-bar">
+      <div class="brand-cluster">
+        <div class="atom-emblem" id="atom-emblem" title="ATOM Slicer P1S">
+          <span class="atom-glyph">⚛</span>
+        </div>
+        <div class="brand-meta">
+          <div class="brand-row">
+            <span class="brand-name">ATOM</span>
+            <span class="brand-sep">//</span>
+            <span class="state-pill" id="state-pill">
+              <span class="pulse-dot"></span>
+              <span id="state-text">LINKING</span>
+            </span>
+            <span class="ro-pill" id="top-ro-pill" hidden>READ-ONLY</span>
+          </div>
+          <div class="stage-line" id="stage-line">CONNECTING TO P1S...</div>
+        </div>
+      </div>
+
+      <!-- Desktop Inline Mission Strip (hidden on mobile) -->
+      <div class="dt-mission-strip">
+        <div class="dt-job-group">
+          <span class="dt-job-name" id="dt-job-name">STANDBY</span>
+          <div class="dt-progress-bar">
+            <div class="dt-progress-fill" id="dt-progress-fill" style="width: 0%"></div>
+          </div>
+        </div>
+        <div class="dt-kpi-row">
+          <span class="dt-kpi dt-kpi-pct" id="dt-pct">--%</span>
+          <span class="dt-kpi-sep">·</span>
+          <span class="dt-kpi" id="dt-layer">L--/--</span>
+          <span class="dt-kpi-sep">·</span>
+          <span class="dt-kpi" id="dt-rem">--</span>
+          <span class="dt-kpi-sep">·</span>
+          <span class="dt-kpi accent-mint" id="dt-eta">ETA --:--</span>
+        </div>
+      </div>
+
+      <div class="top-actions">
+        <!-- Desktop compact speed selector -->
+        <div class="dt-speed-seg lan-only" id="dt-speed-seg" role="group" aria-label="Print speed">
+          <button class="dt-seg-btn" data-speed="1" type="button" title="Silent 50%">50%</button>
+          <button class="dt-seg-btn" data-speed="2" type="button" title="Standard 100%">100%</button>
+          <button class="dt-seg-btn" data-speed="3" type="button" title="Sport 124%">124%</button>
+          <button class="dt-seg-btn dt-ludic" data-speed="4" type="button" title="Ludicrous 166%">166%</button>
+        </div>
+
+        <div class="wifi-meter" id="wifi-meter" title="Wi-Fi Signal">
+          <span class="wbar b1"></span>
+          <span class="wbar b2"></span>
+          <span class="wbar b3"></span>
+          <span class="wbar b4"></span>
+          <span class="wifi-dbm" id="wifi-dbm">--</span>
+        </div>
+        <button class="icon-btn desktop-only" id="btn-qr-open" type="button" aria-label="Show mobile QR code" title="Beam to phone (QR)">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/>
+            <rect x="3" y="14" width="7" height="7"/><path d="M14 14h3v3h-3zM20 14v7M14 20h3"/>
+          </svg>
+        </button>
+        <button class="icon-btn" id="btn-audio" type="button" aria-label="Toggle ambient synth" title="Quantum Audio Synth">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/>
+            <path class="wave-off" d="M22 9l-6 6M16 9l6 6"/>
+            <path class="wave-on" d="M15.54 8.46a5 5 0 0 1 0 7.07M19.07 4.93a10 10 0 0 1 0 14.14"/>
+          </svg>
+        </button>
+        <button class="icon-btn" id="btn-light-quick" type="button" aria-label="Toggle chamber light" title="Chamber Light">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M9 18h6M10 22h4"/>
+            <path d="M15.09 14c.18-.98.65-1.74 1.41-2.5A4.65 4.65 0 0 0 18 8 6 6 0 0 0 6 8c0 1 .23 2.23 1.5 3.5A4.61 4.61 0 0 1 8.91 14"/>
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- Main Viewport (Mobile: tabbed vertical scroll | Desktop: zero-scroll 2-row Precision Bridge) -->
+    <main class="views-wrap" id="views-wrap" data-dt-cinema="live">
+
+      <!-- ================= TAB 1: LIVE CAMERA + HERO HUD ================= -->
+      <section class="view active" id="view-live" data-view="live">
+        <!-- WebGPU Live Camera Cinema -->
+        <div class="cam-stage" id="cam-stage">
+          <canvas id="cam-canvas"></canvas>
+
+          <!-- Tactical Reticle Overlay -->
+          <div class="cam-hud" id="cam-hud">
+            <div class="reticle tl"></div>
+            <div class="reticle tr"></div>
+            <div class="reticle bl"></div>
+            <div class="reticle br"></div>
+            <div class="crosshair" aria-hidden="true"></div>
+
+            <div class="cam-hud-top">
+              <div class="cam-top-left">
+                <div class="rec-badge" id="cam-rec-badge">
+                  <span class="rec-dot"></span>
+                  <span id="cam-status-label">ACQUIRING</span>
+                </div>
+                <!-- Desktop Live / Reel mode toggle right inside cinema -->
+                <div class="dt-cinema-switch" role="tablist">
+                  <button class="dt-sw-btn active" data-cinema="live" type="button">LIVE</button>
+                  <button class="dt-sw-btn" data-cinema="reel" type="button">REEL <span id="dt-reel-count">0</span></button>
+                </div>
+              </div>
+              <div class="cam-telemetry-chips">
+                <span class="chip gpu-chip" id="cam-gpu-chip">WGPU</span>
+                <span class="chip" id="cam-fps-chip">-- FPS</span>
+                <span class="chip" id="cam-age-chip">--</span>
+                <span class="chip fx-chip" id="cam-fx-chip">OPTICAL</span>
+              </div>
+            </div>
+
+            <div class="cam-hud-bottom">
+              <div class="cam-mini-btns">
+                <button class="cam-pill-btn" id="btn-hud-toggle" type="button">HUD</button>
+                <button class="cam-pill-btn mobile-only" id="btn-cam-expand" type="button">EXPAND</button>
+                <button class="cam-pill-btn" id="btn-zoom-reset" type="button" hidden>1.0×</button>
+              </div>
+
+              <!-- Desktop overlaid shader switcher right inside camera stage -->
+              <div class="dt-fx-inline" id="dt-fx-inline" role="tablist">
+                <button class="fx-btn active" data-fx="0" type="button"><span class="fx-dot d0"></span>OPTICAL</button>
+                <button class="fx-btn" data-fx="1" type="button"><span class="fx-dot d1"></span>THERMAL</button>
+                <button class="fx-btn" data-fx="2" type="button"><span class="fx-dot d2"></span>NVG</button>
+                <button class="fx-btn" data-fx="3" type="button"><span class="fx-dot d3"></span>LIDAR</button>
+                <button class="fx-btn" data-fx="4" type="button"><span class="fx-dot d4"></span>DELTA</button>
+                <button class="fx-btn fx-acid" data-fx="5" type="button"><span class="fx-dot d5"></span>ACID</button>
+              </div>
+
+              <button class="cam-snap-btn" id="btn-snap" type="button" aria-label="Capture HUD snapshot" title="Capture Snapshot">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/>
+                  <circle cx="12" cy="13" r="4"/>
+                </svg>
+              </button>
+            </div>
+
+            <div class="cam-laser-track">
+              <div class="cam-laser-fill" id="cam-laser-fill" style="width: 0%"></div>
+            </div>
+          </div>
+
+          <div class="cam-loader" id="cam-loader">
+            <div class="scanner-ring"></div>
+            <div class="loader-text" id="cam-loader-text">SYNCING P1S OPTICAL LINK...</div>
+          </div>
+        </div>
+
+        <!-- Secure-context WebGPU prompt (only shown if opened over non-HTTPS LAN IP) -->
+        <a class="https-banner" id="https-banner" hidden>
+          <span>⚡ TAP TO SWITCH TO HTTPS &amp; UNLOCK RAW WEBGPU SHADERS</span>
+          <span class="https-arrow">↗</span>
+        </a>
+
+        <!-- Mobile Vision Shader FX Switcher -->
+        <div class="fx-bar mobile-only-flex" role="tablist" aria-label="Live video shader modes">
+          <button class="fx-btn active" data-fx="0" type="button"><span class="fx-dot d0"></span>OPTICAL</button>
+          <button class="fx-btn" data-fx="1" type="button"><span class="fx-dot d1"></span>THERMAL</button>
+          <button class="fx-btn" data-fx="2" type="button"><span class="fx-dot d2"></span>NVG</button>
+          <button class="fx-btn" data-fx="3" type="button"><span class="fx-dot d3"></span>LIDAR</button>
+          <button class="fx-btn" data-fx="4" type="button"><span class="fx-dot d4"></span>DELTA</button>
+          <button class="fx-btn fx-acid" data-fx="5" type="button"><span class="fx-dot d5"></span>ACID</button>
+        </div>
+
+        <!-- Hero Progress Mission Card (Mobile only; desktop uses topbar strip) -->
+        <article class="glass-card hero-card mobile-only-block">
+          <div class="hero-top">
+            <div class="job-meta">
+              <div class="eyebrow">ACTIVE TRANSMISSION</div>
+              <div class="job-marquee-wrap">
+                <div class="job-name" id="job-name">STANDBY</div>
+              </div>
+            </div>
+            <div class="hero-pct-wrap">
+              <span class="hero-pct" id="hero-pct">--</span>
+              <span class="hero-pct-sym">%</span>
+            </div>
+          </div>
+
+          <div class="plasma-track">
+            <div class="plasma-fill" id="plasma-fill" style="width: 0%">
+              <div class="plasma-head"></div>
+            </div>
+            <div class="plasma-ticks" aria-hidden="true">
+              <span></span><span></span><span></span><span></span><span></span>
+              <span></span><span></span><span></span><span></span>
+            </div>
+          </div>
+
+          <div class="mission-grid">
+            <div class="m-stat">
+              <div class="m-label">LAYER</div>
+              <div class="m-val" id="stat-layer">--</div>
+              <div class="m-sub" id="stat-pace">pacing --</div>
+            </div>
+            <div class="m-stat">
+              <div class="m-label">REMAINING</div>
+              <div class="m-val" id="stat-remaining">--</div>
+              <div class="m-sub" id="stat-speed-sub">100% STD</div>
+            </div>
+            <div class="m-stat">
+              <div class="m-label">ETA LOCAL</div>
+              <div class="m-val accent-mint" id="stat-eta">--:--</div>
+              <div class="m-sub" id="stat-eta-day">local clock</div>
+            </div>
+          </div>
+        </article>
+
+        <!-- Dual Molten Thermal Reactors (Mobile only; desktop integrates live temps in Bay 1) -->
+        <div class="reactor-row mobile-only-grid">
+          <article class="glass-card reactor-card" id="card-nozzle">
+            <div class="reactor-svg-wrap">
+              <svg class="arc-svg" viewBox="0 0 120 120">
+                <circle class="arc-bg" cx="60" cy="60" r="48"/>
+                <circle class="arc-target" id="arc-nozzle-target" cx="60" cy="60" r="48"/>
+                <circle class="arc-val" id="arc-nozzle-val" cx="60" cy="60" r="48"/>
+              </svg>
+              <div class="reactor-center">
+                <div class="reactor-num" id="temp-nozzle">--°</div>
+                <div class="reactor-tgt" id="temp-nozzle-tgt">TGT --°</div>
+              </div>
+            </div>
+            <div class="reactor-footer">
+              <span class="reactor-name">NOZZLE</span>
+              <span class="reactor-spec" id="nozzle-spec">0.4mm</span>
+            </div>
+          </article>
+
+          <article class="glass-card reactor-card" id="card-bed">
+            <div class="reactor-svg-wrap">
+              <svg class="arc-svg" viewBox="0 0 120 120">
+                <circle class="arc-bg" cx="60" cy="60" r="48"/>
+                <circle class="arc-target" id="arc-bed-target" cx="60" cy="60" r="48"/>
+                <circle class="arc-val" id="arc-bed-val" cx="60" cy="60" r="48"/>
+              </svg>
+              <div class="reactor-center">
+                <div class="reactor-num" id="temp-bed">--°</div>
+                <div class="reactor-tgt" id="temp-bed-tgt">TGT --°</div>
+              </div>
+            </div>
+            <div class="reactor-footer">
+              <span class="reactor-name">HEATBED</span>
+              <span class="reactor-spec" id="bed-delta">Δ --°</span>
+            </div>
+          </article>
+        </div>
+
+        <!-- Mobile Quick Gear Strip -->
+        <article class="glass-card quick-strip mobile-only-block">
+          <div class="strip-head">
+            <span class="eyebrow">VELOCITY GEAR</span>
+            <span class="strip-meta" id="quick-gear-label">STANDARD · 100%</span>
+          </div>
+          <div class="gear-pills" id="live-gear-pills">
+            <button class="gear-pill" data-speed="1" type="button"><span>50%</span><small>SILENT</small></button>
+            <button class="gear-pill" data-speed="2" type="button"><span>100%</span><small>STD</small></button>
+            <button class="gear-pill" data-speed="3" type="button"><span>124%</span><small>SPORT</small></button>
+            <button class="gear-pill gear-ludicrous" data-speed="4" type="button"><span>166%</span><small>LUDIC</small></button>
+          </div>
+        </article>
+
+        <!-- HMS Fault Alert -->
+        <article class="glass-card alert-card" id="alert-card" hidden>
+          <div class="alert-title">⚠ HARDWARE HEALTH ALERT</div>
+          <div class="alert-body" id="alert-body"></div>
+        </article>
+      </section>
+
+      <!-- ================= TAB 2: CORE 3D HOLOGRAM & DEEP TELEMETRY ================= -->
+      <section class="view" id="view-core" data-view="core">
+        <!-- Interactive 3D WebGPU Toolpath Hologram -->
+        <article class="glass-card holo-card">
+          <div class="card-head holo-top-chrome">
+            <div>
+              <div class="eyebrow">256³ MM WEBGPU TOOLPATH HOLOGRAM</div>
+              <div class="card-title" id="holo-title">Z-SLICE TELEMETRY</div>
+            </div>
+            <div class="holo-head-btns">
+              <button class="mini-chip-btn active" id="btn-holo-fit" type="button">FIT</button>
+              <button class="mini-chip-btn" id="btn-gyro" type="button">GYRO</button>
+            </div>
+          </div>
+
+          <div class="holo-stage">
+            <canvas id="holo-canvas"></canvas>
+
+            <div class="holo-hud-tl">
+              <span class="chip" id="holo-model-badge">SCANNING JOB...</span>
+            </div>
+
+            <div class="holo-hud-tr desktop-flex">
+              <button class="mini-chip-btn active" data-hmode="0" type="button">FEATURES</button>
+              <button class="mini-chip-btn" data-hmode="1" type="button">PLASMA</button>
+              <button class="mini-chip-btn" data-hmode="2" type="button">X-RAY</button>
+              <button class="mini-chip-btn active" data-ghost-sync type="button">GHOST</button>
+              <button class="mini-chip-btn active" data-fit-sync type="button">FIT</button>
+            </div>
+
+            <div class="holo-hud-bl">
+              <span id="holo-z-readout">Z: 0.0mm</span>
+              <span id="holo-k-readout">PA K: --</span>
+            </div>
+            <div class="holo-hud-br" id="holo-box-readout">DRAG TO ORBIT</div>
+          </div>
+
+          <!-- Mobile Hologram shader & ghost controls -->
+          <div class="holo-controls mobile-only-flex">
+            <button class="mini-chip-btn active" data-hmode="0" type="button">FEATURES</button>
+            <button class="mini-chip-btn" data-hmode="1" type="button">PLASMA</button>
+            <button class="mini-chip-btn" data-hmode="2" type="button">X-RAY</button>
+            <button class="mini-chip-btn active" id="btn-holo-ghost" type="button">GHOST</button>
+          </div>
+
+          <!-- Interactive Layer Slice Scrubber -->
+          <div class="holo-scrubber">
+            <button class="mini-chip-btn active" id="btn-holo-live" type="button">● LIVE</button>
+            <input type="range" id="holo-layer-slider" min="1" max="1" value="1" step="1">
+            <span class="holo-slice-val" id="holo-slice-val">L--</span>
+          </div>
+        </article>
+
+        <!-- BAY 1 (Desktop): Thermal Reactor + 30-Minute Oscilloscope -->
+        <article class="glass-card scope-card">
+          <div class="card-head">
+            <div>
+              <div class="eyebrow">THERMAL REACTOR</div>
+              <div class="dt-thermals-inline">
+                <span class="dt-t-item t-noz"><small>NOZ</small> <strong id="dt-temp-noz">--°</strong> <em id="dt-tgt-noz">/ --°</em></span>
+                <span class="dt-t-item t-bed"><small>BED</small> <strong id="dt-temp-bed">--°</strong> <em id="dt-tgt-bed">/ --°</em></span>
+              </div>
+              <div class="card-title mobile-only-block">30-MIN TELEMETRY TRACE</div>
+            </div>
+            <div class="scope-legend">
+              <span class="leg leg-noz">NOZ</span>
+              <span class="leg leg-bed">BED</span>
+            </div>
+          </div>
+          <div class="scope-wrap">
+            <canvas id="scope-canvas"></canvas>
+          </div>
+        </article>
+
+        <!-- BAY 2 (Desktop): Deep 3MF Model Intelligence & Per-Layer Mass Profile -->
+        <article class="glass-card intel-card" id="intel-card">
+          <div class="card-head">
+            <div>
+              <div class="eyebrow">3MF / G-CODE ANALYSIS</div>
+              <div class="card-title" id="intel-title">MODEL INTELLIGENCE</div>
+            </div>
+            <span class="chip" id="intel-status-chip">IDLE</span>
+          </div>
+
+          <div class="intel-grid">
+            <div class="m-stat">
+              <div class="m-label">DIMENSIONS</div>
+              <div class="m-val" id="intel-dims">--</div>
+              <div class="m-sub" id="intel-fit">256³ P1S plate</div>
+            </div>
+            <div class="m-stat">
+              <div class="m-label">MASS PROGRESS</div>
+              <div class="m-val accent-mint" id="intel-mass">--</div>
+              <div class="m-sub" id="intel-mass-sub">-- left</div>
+            </div>
+            <div class="m-stat">
+              <div class="m-label">LAYER HEIGHT</div>
+              <div class="m-val" id="intel-lh">--</div>
+              <div class="m-sub" id="intel-segs">-- paths</div>
+            </div>
+            <div class="m-stat">
+              <div class="m-label">SPEED / RETRACT</div>
+              <div class="m-val" id="intel-speed">--</div>
+              <div class="m-sub" id="intel-retracts">-- retracts</div>
+            </div>
+          </div>
+
+          <div class="profile-section">
+            <div class="strip-head">
+              <span class="eyebrow">PER-LAYER MASS PROFILE</span>
+              <span class="strip-meta" id="profile-layer-meta">DRAG TO SCRUB</span>
+            </div>
+            <div class="profile-wrap">
+              <canvas id="profile-canvas"></canvas>
+            </div>
+          </div>
+
+          <div class="feat-section">
+            <div class="strip-head">
+              <span class="eyebrow">COMPOSITION</span>
+              <span class="strip-meta" id="intel-file-size">--</span>
+            </div>
+            <div class="feat-bar" id="feat-bar"></div>
+            <div class="feat-legend" id="feat-legend"></div>
+          </div>
+        </article>
+
+        <!-- BAY 3 (Desktop): Cooling Turbines + Filament Spool Bay + HMS -->
+        <article class="glass-card fans-card">
+          <div class="card-head">
+            <div>
+              <div class="eyebrow">COOLING &amp; MATERIAL FEED</div>
+              <div class="card-title mobile-only-block">COOLING TURBINES</div>
+            </div>
+            <span class="eyebrow" id="hardware-spec">P1S · 0.4MM</span>
+          </div>
+
+          <div class="turbine-grid">
+            <div class="turbine-cell" id="turb-part">
+              <div class="turbine-ring">
+                <svg class="turbine-blades" viewBox="0 0 64 64">
+                  <g fill="currentColor">
+                    <path d="M32 32 C30 18 36 8 44 10 C48 12 42 24 32 32Z"/>
+                    <path d="M32 32 C30 18 36 8 44 10 C48 12 42 24 32 32Z" transform="rotate(72 32 32)"/>
+                    <path d="M32 32 C30 18 36 8 44 10 C48 12 42 24 32 32Z" transform="rotate(144 32 32)"/>
+                    <path d="M32 32 C30 18 36 8 44 10 C48 12 42 24 32 32Z" transform="rotate(216 32 32)"/>
+                    <path d="M32 32 C30 18 36 8 44 10 C48 12 42 24 32 32Z" transform="rotate(288 32 32)"/>
+                  </g>
+                  <circle cx="32" cy="32" r="6" fill="#08101C" stroke="currentColor" stroke-width="2.5"/>
+                </svg>
+              </div>
+              <div class="turbine-pct" id="fan-part-val">--%</div>
+              <div class="turbine-lbl">PART</div>
+            </div>
+
+            <div class="turbine-cell" id="turb-aux">
+              <div class="turbine-ring">
+                <svg class="turbine-blades" viewBox="0 0 64 64">
+                  <g fill="currentColor">
+                    <path d="M32 32 C30 18 36 8 44 10 C48 12 42 24 32 32Z"/>
+                    <path d="M32 32 C30 18 36 8 44 10 C48 12 42 24 32 32Z" transform="rotate(72 32 32)"/>
+                    <path d="M32 32 C30 18 36 8 44 10 C48 12 42 24 32 32Z" transform="rotate(144 32 32)"/>
+                    <path d="M32 32 C30 18 36 8 44 10 C48 12 42 24 32 32Z" transform="rotate(216 32 32)"/>
+                    <path d="M32 32 C30 18 36 8 44 10 C48 12 42 24 32 32Z" transform="rotate(288 32 32)"/>
+                  </g>
+                  <circle cx="32" cy="32" r="6" fill="#08101C" stroke="currentColor" stroke-width="2.5"/>
+                </svg>
+              </div>
+              <div class="turbine-pct" id="fan-aux-val">--%</div>
+              <div class="turbine-lbl">AUX</div>
+            </div>
+
+            <div class="turbine-cell" id="turb-chamber">
+              <div class="turbine-ring">
+                <svg class="turbine-blades" viewBox="0 0 64 64">
+                  <g fill="currentColor">
+                    <path d="M32 32 C30 18 36 8 44 10 C48 12 42 24 32 32Z"/>
+                    <path d="M32 32 C30 18 36 8 44 10 C48 12 42 24 32 32Z" transform="rotate(72 32 32)"/>
+                    <path d="M32 32 C30 18 36 8 44 10 C48 12 42 24 32 32Z" transform="rotate(144 32 32)"/>
+                    <path d="M32 32 C30 18 36 8 44 10 C48 12 42 24 32 32Z" transform="rotate(216 32 32)"/>
+                    <path d="M32 32 C30 18 36 8 44 10 C48 12 42 24 32 32Z" transform="rotate(288 32 32)"/>
+                  </g>
+                  <circle cx="32" cy="32" r="6" fill="#08101C" stroke="currentColor" stroke-width="2.5"/>
+                </svg>
+              </div>
+              <div class="turbine-pct" id="fan-chamber-val">--%</div>
+              <div class="turbine-lbl">EXHAUST</div>
+            </div>
+
+            <div class="turbine-cell" id="turb-hotend">
+              <div class="turbine-ring">
+                <svg class="turbine-blades" viewBox="0 0 64 64">
+                  <g fill="currentColor">
+                    <path d="M32 32 C30 18 36 8 44 10 C48 12 42 24 32 32Z"/>
+                    <path d="M32 32 C30 18 36 8 44 10 C48 12 42 24 32 32Z" transform="rotate(72 32 32)"/>
+                    <path d="M32 32 C30 18 36 8 44 10 C48 12 42 24 32 32Z" transform="rotate(144 32 32)"/>
+                    <path d="M32 32 C30 18 36 8 44 10 C48 12 42 24 32 32Z" transform="rotate(216 32 32)"/>
+                    <path d="M32 32 C30 18 36 8 44 10 C48 12 42 24 32 32Z" transform="rotate(288 32 32)"/>
+                  </g>
+                  <circle cx="32" cy="32" r="6" fill="#08101C" stroke="currentColor" stroke-width="2.5"/>
+                </svg>
+              </div>
+              <div class="turbine-pct" id="fan-hotend-val">--%</div>
+              <div class="turbine-lbl">HOTEND</div>
+            </div>
+          </div>
+
+          <!-- Spool bay + diagnostics integrated cleanly inside Bay 3 on desktop -->
+          <div class="bay-sub-block">
+            <div class="strip-head">
+              <span class="eyebrow" id="spool-title">FILAMENT BAY</span>
+              <span class="eyebrow accent-mint" id="diag-hms">NOMINAL // 0 FAULTS</span>
+            </div>
+            <div id="spool-bay" class="spool-bay"></div>
+            <div class="diag-compact">
+              <span>SD: <strong id="diag-sd">--</strong></span>
+              <span>SRC: <strong id="diag-source">--</strong></span>
+              <span id="diag-nozzle-hw">--</span>
+            </div>
+          </div>
+        </article>
+      </section>
+
+      <!-- ================= TAB 3: TIMELAPSE REEL (Desktop: overlays left cinema when toggled) ================= -->
+      <section class="view" id="view-reel" data-view="reel">
+        <article class="glass-card reel-card">
+          <div class="card-head">
+            <div class="reel-head-left">
+              <div class="dt-cinema-switch" role="tablist">
+                <button class="dt-sw-btn" data-cinema="live" type="button">LIVE</button>
+                <button class="dt-sw-btn active" data-cinema="reel" type="button">REEL</button>
+              </div>
+              <div>
+                <div class="eyebrow">IN-RAM OPTICAL BUFFER</div>
+                <div class="card-title">INSTANT TIMELAPSE REEL</div>
+              </div>
+            </div>
+            <button class="mini-chip-btn" id="btn-reel-refresh" type="button">SYNC</button>
+          </div>
+
+          <div class="reel-stage">
+            <img id="reel-img" alt="Timelapse frame">
+            <div class="reel-empty" id="reel-empty">CAPTURING FRAMES INTO RAM RING...</div>
+            <div class="reel-overlay-top">
+              <span class="chip" id="reel-counter">0 / 0</span>
+              <span class="chip" id="reel-meta-chip">LAYER --</span>
+            </div>
+            <div class="reel-overlay-bot">
+              <span class="chip" id="reel-time-chip">--:--:--</span>
+              <button class="cam-pill-btn" id="btn-reel-save" type="button">SAVE JPG</button>
+            </div>
+          </div>
+
+          <div class="reel-bar-wrap">
+            <div class="reel-scrubber">
+              <input type="range" id="reel-slider" min="0" max="0" value="0" step="1">
+            </div>
+            <div class="reel-controls">
+              <button class="reel-play-btn" id="btn-reel-play" type="button">▶ PLAY REEL</button>
+              <button class="mini-chip-btn" id="btn-reel-speed" type="button">4× FPS</button>
+              <button class="mini-chip-btn" id="btn-reel-loop" type="button">LOOP</button>
+            </div>
+          </div>
+        </article>
+
+        <article class="glass-card reel-info-card mobile-only-block">
+          <div class="eyebrow">RING BUFFER ARCHITECTURE</div>
+          <p class="muted-copy">
+            The Rust daemon continuously retains up to <strong>180 live P1S frames</strong> in memory—sampling rapidly on startup, then every 12 seconds and on every layer transition—so you can scrub your print's history instantly without touching the SD card.
+          </p>
+        </article>
+      </section>
+
+      <!-- ================= TAB 4: DECK / BAY 4 LIVE BUS & MISSION CONTROLS ================= -->
+      <section class="view" id="view-deck" data-view="deck">
+        <article class="glass-card ro-banner mobile-only-block" id="ro-banner" hidden>
+          <div class="eyebrow">PUBLIC READ-ONLY TRANSMISSION</div>
+          <p class="muted-copy">
+            Live WebGPU video, 3D toolpath hologram, timelapse reel, and ambient synth are unlocked. Printer hardware controls are locked to local LAN only.
+          </p>
+        </article>
+
+        <article class="glass-card deck-card mobile-only-block">
+          <div class="eyebrow">PRINTER COMMAND DECK</div>
+          <div class="deck-grid">
+            <button class="deck-tile lan-only" id="deck-light-btn" type="button">
+              <div class="tile-icon">☀</div>
+              <div class="tile-label">CHAMBER LED</div>
+              <div class="tile-state" id="deck-light-state">--</div>
+            </button>
+
+            <button class="deck-tile lan-only" id="deck-pause-btn" type="button">
+              <div class="tile-icon" id="deck-pause-icon">⏸</div>
+              <div class="tile-label" id="deck-pause-label">PAUSE PRINT</div>
+              <div class="tile-state" id="deck-pause-state">STANDBY</div>
+            </button>
+
+            <button class="deck-tile" id="deck-synth-btn" type="button">
+              <div class="tile-icon">◈</div>
+              <div class="tile-label">QUANTUM SYNTH</div>
+              <div class="tile-state" id="deck-synth-state">MUTED</div>
+            </button>
+
+            <button class="deck-tile lan-only" id="deck-resync-btn" type="button">
+              <div class="tile-icon">↻</div>
+              <div class="tile-label">FORCE RESYNC</div>
+              <div class="tile-state">MQTT PUSHALL</div>
+            </button>
+          </div>
+        </article>
+
+        <article class="glass-card deck-card lan-only mobile-only-block">
+          <div class="eyebrow">KINEMATIC SPEED OVERRIDE</div>
+          <div class="gear-pills" id="deck-gear-pills">
+            <button class="gear-pill" data-speed="1" type="button"><span>50%</span><small>SILENT</small></button>
+            <button class="gear-pill" data-speed="2" type="button"><span>100%</span><small>STD</small></button>
+            <button class="gear-pill" data-speed="3" type="button"><span>124%</span><small>SPORT</small></button>
+            <button class="gear-pill gear-ludicrous" data-speed="4" type="button"><span>166%</span><small>LUDIC</small></button>
+          </div>
+        </article>
+
+        <article class="glass-card abort-card lan-only mobile-only-block">
+          <div class="eyebrow danger-text">EMERGENCY PRINT TERMINATION</div>
+          <div class="slide-rail" id="abort-rail">
+            <div class="slide-fill" id="abort-fill"></div>
+            <div class="slide-label" id="abort-label">SLIDE TO ABORT PRINT ▸▸▸</div>
+            <div class="slide-knob" id="abort-knob" role="slider" aria-label="Slide to abort print">✕</div>
+          </div>
+        </article>
+
+        <!-- BAY 4 (Desktop): Live MQTT Bus + Compact Precision Action Bar -->
+        <article class="glass-card console-card">
+          <div class="card-head">
+            <div>
+              <div class="eyebrow">REAL-TIME BUS</div>
+              <div class="card-title mobile-only-block">MQTT EVENT LOG</div>
+            </div>
+            <span class="eyebrow" id="console-count">0 EVENTS</span>
+          </div>
+          <div class="console-log" id="console-log"></div>
+
+          <!-- Desktop compact guarded mission controls -->
+          <div class="dt-action-bar lan-only">
+            <button class="dt-act-btn" id="dt-pause-btn" type="button">⏸ PAUSE</button>
+            <button class="dt-act-btn" id="dt-resync-btn" type="button">↻ SYNC</button>
+            <button class="dt-act-btn dt-act-danger" id="dt-abort-btn" type="button">✕ ABORT</button>
+          </div>
+        </article>
+      </section>
+    </main>
+
+    <!-- Toast feedback banner -->
+    <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+    <!-- Mobile Bottom Floating Glass Dock -->
+    <nav class="dock" aria-label="Primary navigation">
+      <button class="dock-btn active" data-tab="live" type="button">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <polygon points="23 7 16 12 23 17 23 7"/>
+          <rect x="1" y="5" width="15" height="14" rx="2" ry="2"/>
+        </svg>
+        <span>LIVE</span>
+      </button>
+      <button class="dock-btn" data-tab="core" type="button">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <polygon points="12 2 2 7 12 12 22 7 12 2"/>
+          <polyline points="2 17 12 22 22 17"/>
+          <polyline points="2 12 12 17 22 12"/>
+        </svg>
+        <span>CORE</span>
+      </button>
+      <button class="dock-btn" data-tab="reel" type="button">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <circle cx="12" cy="12" r="10"/>
+          <polygon points="10 8 16 12 10 16 10 8"/>
+        </svg>
+        <span>REEL</span>
+        <span class="dock-badge" id="reel-badge" hidden>0</span>
+      </button>
+      <button class="dock-btn" data-tab="deck" type="button">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <line x1="4" y1="21" x2="4" y2="14"/>
+          <line x1="4" y1="10" x2="4" y2="3"/>
+          <line x1="12" y1="21" x2="12" y2="12"/>
+          <line x1="12" y1="8" x2="12" y2="3"/>
+          <line x1="20" y1="21" x2="20" y2="16"/>
+          <line x1="20" y1="12" x2="20" y2="3"/>
+          <line x1="1" y1="14" x2="7" y2="14"/>
+          <line x1="9" y1="8" x2="15" y2="8"/>
+          <line x1="17" y1="16" x2="23" y2="16"/>
+        </svg>
+        <span id="dock-deck-label">DECK</span>
+      </button>
+    </nav>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

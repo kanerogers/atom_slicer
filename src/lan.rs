@@ -259,6 +259,7 @@ struct Settings {
     access_code: String,
 }
 
+#[derive(Clone)]
 pub struct Printer {
     ip: IpAddr,
     pub serial: String,

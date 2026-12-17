@@ -1,0 +1,161 @@
+#version 460
+#extension GL_EXT_mesh_shader : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+// Up to 8 segments per workgroup => 64 OBB vertices, 96 OBB triangles.
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+layout(triangles, max_vertices = 64, max_primitives = 96) out;
+
+layout(buffer_reference, scalar) readonly buffer SceneUniform {
+    mat4 view_proj;
+    vec4 frustum[6];
+    vec4 eye;
+    vec4 offset_cut;
+    vec4 bounds_z;
+    vec4 footprint_xy;
+    uvec4 mode_flags;
+    vec4 toolpath_params;
+};
+
+struct GpuSegCluster {
+    uint seg_offset;
+    uint seg_count;
+    uint min_layer;
+    uint max_layer;
+    vec3 center;
+    float radius;
+};
+
+struct GpuSegment {
+    vec3 a;
+    vec3 b;
+    uint layer;
+    uint packed_feat_width; // bits 0..7 = feature, bits 8..23 = width_um
+    float feedrate;
+    float height;
+};
+
+layout(buffer_reference, scalar) readonly buffer ClusterBuffer {
+    GpuSegCluster items[];
+};
+
+layout(buffer_reference, scalar) readonly buffer SegmentBuffer {
+    GpuSegment items[];
+};
+
+layout(push_constant, scalar) uniform Push {
+    uint64_t scene_bda;
+    uint64_t clusters_bda;
+    uint64_t segments_bda;
+    uint cluster_count;
+    uint _pad;
+} pc;
+
+struct TaskPayload {
+    uint cluster_ids[32];
+};
+
+taskPayloadSharedEXT TaskPayload payload;
+
+layout(location = 0) out vec3 v_world[];
+layout(location = 1) perprimitiveEXT flat out uint p_seg_idx[];
+
+// Outward CCW box triangle indices for the 8 OBB corners:
+//   0: (-,-,-)  1: (+,-,-)  2: (+,+,-)  3: (-,+,-)
+//   4: (-,-,+)  5: (+,-,+)  6: (+,+,+)  7: (-,+,+)
+const uvec3 BOX_TRIS[12] = uvec3[](
+    uvec3(0u, 2u, 1u), uvec3(0u, 3u, 2u), // -w bottom
+    uvec3(4u, 5u, 6u), uvec3(4u, 6u, 7u), // +w top
+    uvec3(0u, 1u, 5u), uvec3(0u, 5u, 4u), // -v right/left
+    uvec3(2u, 3u, 7u), uvec3(2u, 7u, 6u), // +v left/right
+    uvec3(0u, 4u, 7u), uvec3(0u, 7u, 3u), // -u start cap
+    uvec3(1u, 2u, 6u), uvec3(1u, 6u, 5u)  // +u end cap
+);
+
+const vec3 BOX_SIGNS[8] = vec3[](
+    vec3(-1.0, -1.0, -1.0),
+    vec3( 1.0, -1.0, -1.0),
+    vec3( 1.0,  1.0, -1.0),
+    vec3(-1.0,  1.0, -1.0),
+    vec3(-1.0, -1.0,  1.0),
+    vec3( 1.0, -1.0,  1.0),
+    vec3( 1.0,  1.0,  1.0),
+    vec3(-1.0,  1.0,  1.0)
+);
+
+shared uint s_active_segs[8];
+shared uint s_active_count;
+
+void main() {
+    uint lid = gl_LocalInvocationIndex;
+    uint cluster_id = payload.cluster_ids[gl_WorkGroupID.x];
+
+    SceneUniform scene = SceneUniform(pc.scene_bda);
+    GpuSegCluster c = ClusterBuffer(pc.clusters_bda).items[cluster_id];
+    SegmentBuffer segs = SegmentBuffer(pc.segments_bda);
+
+    if (lid == 0u) {
+        s_active_count = 0u;
+    }
+    barrier();
+
+    if (lid < c.seg_count) {
+        uint seg_idx = c.seg_offset + lid;
+        uint layer = segs.items[seg_idx].layer;
+        uint max_layer = scene.mode_flags.w;
+        bool solo = (scene.mode_flags.z != 0u);
+        if (layer <= max_layer && (!solo || layer == max_layer)) {
+            uint slot = atomicAdd(s_active_count, 1u);
+            s_active_segs[slot] = seg_idx;
+        }
+    }
+    barrier();
+
+    uint n_segs = s_active_count;
+    uint vert_count = n_segs * 8u;
+    uint prim_count = n_segs * 12u;
+    SetMeshOutputsEXT(vert_count, prim_count);
+
+    // Emit OBB vertices (up to 64 vertices across 32 threads).
+    for (uint i = lid; i < vert_count; i += 32u) {
+        uint local_seg = i >> 3u;
+        uint corner = i & 7u;
+        uint seg_idx = s_active_segs[local_seg];
+        GpuSegment s = segs.items[seg_idx];
+
+        float width_mm = float((s.packed_feat_width >> 8u) & 0xFFFFu) * 0.001;
+        float rx = clamp(width_mm * 0.5, 0.14, 0.45);
+        float rz = clamp(s.height * 0.56, 0.045, 0.26);
+
+        vec3 d = s.b - s.a;
+        float len = length(d);
+        vec3 u = (len > 1e-5) ? (d / len) : vec3(1.0, 0.0, 0.0);
+        vec3 v = cross(vec3(0.0, 0.0, 1.0), u);
+        float vlen = length(v);
+        v = (vlen > 1e-4) ? (v / vlen) : vec3(0.0, 1.0, 0.0);
+        vec3 w = normalize(cross(u, v));
+
+        // Center bead vertically so top of bead aligns with nozzle Z.
+        vec3 mid = 0.5 * (s.a + s.b) - w * rz;
+        // 3% OBB padding prevents MSAA sample clipping on capsule silhouettes.
+        float half_u = len * 0.5 + rx * 1.03;
+        float half_v = rx * 1.03;
+        float half_w = rz * 1.03;
+
+        vec3 sign = BOX_SIGNS[corner];
+        vec3 world = mid + u * (sign.x * half_u) + v * (sign.y * half_v) + w * (sign.z * half_w);
+        gl_MeshVerticesEXT[i].gl_Position = scene.view_proj * vec4(world, 1.0);
+        v_world[i] = world;
+    }
+
+    // Emit OBB triangles (up to 96 primitives across 32 threads).
+    for (uint i = lid; i < prim_count; i += 32u) {
+        uint local_seg = i / 12u;
+        uint tri = i % 12u;
+        uint vbase = local_seg * 8u;
+        gl_PrimitiveTriangleIndicesEXT[i] = BOX_TRIS[tri] + uvec3(vbase);
+        p_seg_idx[i] = s_active_segs[local_seg];
+    }
+}

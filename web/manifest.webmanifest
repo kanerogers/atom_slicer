@@ -1,0 +1,18 @@
+{
+  "name": "ATOM // P1S Telemetry HUD",
+  "short_name": "ATOM P1S",
+  "description": "Live Bambu Lab P1S video shader HUD, 3D layer hologram, thermal reactor, and tactile control deck.",
+  "start_url": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#04070C",
+  "theme_color": "#04070C",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

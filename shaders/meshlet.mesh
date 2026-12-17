@@ -1,0 +1,105 @@
+#version 460
+#extension GL_EXT_mesh_shader : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+layout(triangles, max_vertices = 64, max_primitives = 124) out;
+
+layout(buffer_reference, scalar) readonly buffer SceneUniform {
+    mat4 view_proj;
+    vec4 frustum[6];
+    vec4 eye;
+    vec4 offset_cut;
+    vec4 bounds_z;
+    vec4 footprint_xy;
+    uvec4 mode_flags;
+    vec4 toolpath_params;
+};
+
+struct GpuMeshlet {
+    uint vertex_offset;
+    uint triangle_offset;
+    uint vertex_count;
+    uint triangle_count;
+    vec3 center;
+    float radius;
+    vec3 cone_axis;
+    float cone_cutoff;
+};
+
+struct GpuVertex {
+    vec3 pos;
+    vec3 normal;
+};
+
+layout(buffer_reference, scalar) readonly buffer MeshletBuffer {
+    GpuMeshlet items[];
+};
+
+layout(buffer_reference, scalar) readonly buffer VertexBuffer {
+    GpuVertex items[];
+};
+
+layout(buffer_reference, scalar) readonly buffer MeshletVertsBuffer {
+    uint items[];
+};
+
+layout(buffer_reference, scalar) readonly buffer MeshletTrisBuffer {
+    uint8_t items[];
+};
+
+layout(push_constant, scalar) uniform Push {
+    uint64_t scene_bda;
+    uint64_t meshlets_bda;
+    uint64_t vertices_bda;
+    uint64_t meshlet_verts_bda;
+    uint64_t meshlet_tris_bda;
+    uint meshlet_count;
+    uint _pad;
+} pc;
+
+struct TaskPayload {
+    uint meshlet_ids[32];
+};
+
+taskPayloadSharedEXT TaskPayload payload;
+
+layout(location = 0) out vec3 v_world[];
+layout(location = 1) out vec3 v_normal[];
+layout(location = 2) perprimitiveEXT flat out uint p_meshlet_id[];
+
+void main() {
+    uint lid = gl_LocalInvocationIndex;
+    uint meshlet_id = payload.meshlet_ids[gl_WorkGroupID.x];
+
+    SceneUniform scene = SceneUniform(pc.scene_bda);
+    GpuMeshlet m = MeshletBuffer(pc.meshlets_bda).items[meshlet_id];
+    VertexBuffer verts = VertexBuffer(pc.vertices_bda);
+    MeshletVertsBuffer mverts = MeshletVertsBuffer(pc.meshlet_verts_bda);
+    MeshletTrisBuffer mtris = MeshletTrisBuffer(pc.meshlet_tris_bda);
+
+    SetMeshOutputsEXT(m.vertex_count, m.triangle_count);
+
+    // 64 max vertices across 32 threads => 2 lockstep iterations.
+    for (uint i = lid; i < m.vertex_count; i += 32u) {
+        uint global_idx = mverts.items[m.vertex_offset + i];
+        GpuVertex v = verts.items[global_idx];
+        vec3 world = v.pos + scene.offset_cut.xyz;
+        gl_MeshVerticesEXT[i].gl_Position = scene.view_proj * vec4(world, 1.0);
+        v_world[i] = world;
+        v_normal[i] = normalize(v.normal) * scene.bounds_z.w;
+    }
+
+    // 124 max primitives across 32 threads => up to 4 lockstep iterations.
+    for (uint i = lid; i < m.triangle_count; i += 32u) {
+        uint base = m.triangle_offset + i * 3u;
+        uint i0 = uint(mtris.items[base + 0u]);
+        uint i1 = uint(mtris.items[base + 1u]);
+        uint i2 = uint(mtris.items[base + 2u]);
+        gl_PrimitiveTriangleIndicesEXT[i] = uvec3(i0, i1, i2);
+        p_meshlet_id[i] = meshlet_id;
+    }
+}

@@ -1,18 +1,23 @@
+mod camera;
 mod ftps;
 mod gcode;
 mod geom;
+mod job_analyzer;
 mod lan;
 mod mqtt;
 mod preview;
 mod project;
 mod status;
 mod stl;
+mod telemetry;
 mod theme;
 mod tui;
 mod viewer;
+mod web;
 
 use std::env;
 use std::io::{self, IsTerminal};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
@@ -62,6 +67,19 @@ enum Command {
     },
     /// Follow the current job
     Watch,
+    /// Run the persistent mobile HUD web daemon (live video + telemetry)
+    #[command(alias = "daemon")]
+    Serve {
+        /// Address and port to bind the LAN HTTP server to
+        #[arg(long, default_value = "0.0.0.0:7842")]
+        bind: SocketAddr,
+        /// Address and port to bind the LAN HTTPS (WebGPU secure context) server to
+        #[arg(long, default_value = "0.0.0.0:7443")]
+        tls_bind: Option<SocketAddr>,
+        /// Address and port to bind the strict read-only public tunnel upstream to
+        #[arg(long, default_value = "127.0.0.1:7843")]
+        public_bind: Option<SocketAddr>,
+    },
 }
 
 enum Update {
@@ -298,6 +316,14 @@ fn run() -> Result<ExitCode> {
         } => return preview::run(&file, view, summary),
         Command::Print { file } => Some(file),
         Command::Watch => None,
+        Command::Serve {
+            bind,
+            tls_bind,
+            public_bind,
+        } => {
+            web::run(bind, tls_bind, public_bind)?;
+            return Ok(ExitCode::SUCCESS);
+        }
     };
     if io::stdin().is_terminal()
         && io::stdout().is_terminal()

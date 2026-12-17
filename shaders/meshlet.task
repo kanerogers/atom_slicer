@@ -1,0 +1,101 @@
+#version 460
+#extension GL_EXT_mesh_shader : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, scalar) readonly buffer SceneUniform {
+    mat4 view_proj;
+    vec4 frustum[6];
+    vec4 eye;
+    vec4 offset_cut;
+    vec4 bounds_z;
+    vec4 footprint_xy;
+    uvec4 mode_flags;
+    vec4 toolpath_params;
+};
+
+struct GpuMeshlet {
+    uint vertex_offset;
+    uint triangle_offset;
+    uint vertex_count;
+    uint triangle_count;
+    vec3 center;
+    float radius;
+    vec3 cone_axis;
+    float cone_cutoff;
+};
+
+layout(buffer_reference, scalar) readonly buffer MeshletBuffer {
+    GpuMeshlet items[];
+};
+
+layout(push_constant, scalar) uniform Push {
+    uint64_t scene_bda;
+    uint64_t meshlets_bda;
+    uint64_t vertices_bda;
+    uint64_t meshlet_verts_bda;
+    uint64_t meshlet_tris_bda;
+    uint meshlet_count;
+    uint _pad;
+} pc;
+
+struct TaskPayload {
+    uint meshlet_ids[32];
+};
+
+taskPayloadSharedEXT TaskPayload payload;
+shared uint s_visible_count;
+
+void main() {
+    uint lid = gl_LocalInvocationIndex;
+    uint gid = gl_GlobalInvocationID.x;
+
+    if (lid == 0u) {
+        s_visible_count = 0u;
+    }
+    barrier();
+
+    bool visible = false;
+    if (gid < pc.meshlet_count) {
+        SceneUniform scene = SceneUniform(pc.scene_bda);
+        GpuMeshlet m = MeshletBuffer(pc.meshlets_bda).items[gid];
+        vec3 center = m.center + scene.offset_cut.xyz;
+        float radius = m.radius;
+
+        // 1. Z-cutaway plane cluster reject.
+        visible = (center.z - radius) <= scene.offset_cut.w;
+
+        // 2. 6-plane Vulkan frustum sphere cull.
+        if (visible) {
+            for (int i = 0; i < 6; ++i) {
+                vec4 pl = scene.frustum[i];
+                if (dot(pl.xyz, center) + pl.w < -radius) {
+                    visible = false;
+                    break;
+                }
+            }
+        }
+
+        // 3. meshoptimizer backface normal-cone cull (only on closed shells without active cutaway).
+        if (visible && scene.mode_flags.y != 0u && m.cone_cutoff < 1.0) {
+            vec3 axis = m.cone_axis * scene.bounds_z.w;
+            vec3 to_center = center - scene.eye.xyz;
+            if (dot(to_center, axis) >= m.cone_cutoff * length(to_center) + radius) {
+                visible = false;
+            }
+        }
+    }
+
+    if (visible) {
+        uint slot = atomicAdd(s_visible_count, 1u);
+        payload.meshlet_ids[slot] = gid;
+    }
+    barrier();
+
+    if (lid == 0u) {
+        EmitMeshTasksEXT(s_visible_count, 1u, 1u);
+    }
+}

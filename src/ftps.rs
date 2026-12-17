@@ -98,6 +98,93 @@ pub fn upload(
     Ok(())
 }
 
+/// Download a print file (`.gcode.3mf` or `.gcode`) from the P1S FTPS storage into a temporary file.
+pub fn download(
+    printer: &Printer,
+    remote_name: &str,
+    max_bytes: u64,
+    mut progress: impl FnMut(u64, u64),
+) -> Result<tempfile::NamedTempFile> {
+    let tls = printer.tls_config();
+    let mut control = Control(BufReader::new(printer.tls(printer.tcp(990)?, &tls)?));
+    control.expect(&[220])?;
+    control.send("USER bblp")?;
+    match control.reply()? {
+        (230, _) => (),
+        (331, _) => {
+            control.command(&format!("PASS {}", printer.code), &[230])?;
+        }
+        (_, reply) => bail!("FTPS login failed: {reply}"),
+    }
+    control.command("PBSZ 0", &[200])?;
+    control.command("PROT P", &[200])?;
+    control.command("TYPE I", &[200])?;
+
+    let bare = remote_name.trim_start_matches('/');
+    let candidates = [
+        bare.to_owned(),
+        format!("/{bare}"),
+        format!("/cache/{bare}"),
+        format!("cache/{bare}"),
+    ];
+
+    let mut resolved = None;
+    for candidate in &candidates {
+        if let Ok(reply) = control.command(&format!("SIZE {candidate}"), &[213]) {
+            if let Ok(size) = reply[3..].trim().parse::<u64>() {
+                ensure!(
+                    size > 0 && size <= max_bytes,
+                    "remote file {candidate} size {size} exceeds limit ({max_bytes} bytes)"
+                );
+                resolved = Some((candidate.clone(), size));
+                break;
+            }
+        }
+    }
+    let (remote_path, expected_size) = resolved
+        .with_context(|| format!("could not locate {remote_name} on printer FTPS storage"))?;
+
+    let addr = control.command("PASV", &[227])?;
+    let data_tcp = printer.tcp(passive_port(&addr)?)?;
+    control.command(&format!("RETR {remote_path}"), &[125, 150])?;
+    let mut data = printer.tls(data_tcp, &tls)?;
+
+    let mut out = tempfile::NamedTempFile::new().context("create temp file for job download")?;
+    let mut buf = [0u8; 64 * 1024];
+    let mut received = 0u64;
+    let mut last_report = Instant::now();
+    progress(0, expected_size);
+    loop {
+        match data.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                received += n as u64;
+                ensure!(
+                    received <= max_bytes,
+                    "download exceeded maximum allowed size ({max_bytes} bytes)"
+                );
+                out.write_all(&buf[..n])?;
+                if last_report.elapsed() >= Duration::from_millis(500) || received >= expected_size {
+                    progress(received, expected_size);
+                    last_report = Instant::now();
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            // The P1S FTPS data socket frequently closes after EOF without TLS close_notify.
+            Err(e) if e.kind() == ErrorKind::UnexpectedEof && received >= expected_size => break,
+            Err(e) => return Err(e).context("read FTPS data stream"),
+        }
+    }
+    out.flush()?;
+    drop(data);
+    let _ = control.expect(&[226, 250]);
+    ensure!(
+        received == expected_size,
+        "FTPS download incomplete (got {received}, expected {expected_size})"
+    );
+    Ok(out)
+}
+
 fn send_project(
     mut data: Stream,
     project: &mut Project,

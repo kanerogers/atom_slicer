@@ -77,6 +77,7 @@ pub struct Segment {
     pub layer: u32,
     pub feature: FeatureKind,
     pub feedrate: f32,
+    pub width_mm: f32,
 }
 
 #[derive(Clone, Debug)]
@@ -317,6 +318,21 @@ impl Toolpath {
                         vec![(pos, next)]
                     };
 
+                    let total_dist: f32 = chords.iter().map(|(a, b)| (*b - *a).len()).sum();
+                    let est_h = header_layer_height.unwrap_or(0.2).clamp(0.08, 0.45);
+                    let width_mm = if is_extrude && total_dist > 1e-4 {
+                        // 1.75 mm filament cross-section area ≈ 2.4053 mm².
+                        let vol = delta_e * (std::f64::consts::PI * 0.875 * 0.875);
+                        let raw_w = (vol / (f64::from(total_dist) * f64::from(est_h))) as f32;
+                        if raw_w.is_finite() && raw_w > 0.12 {
+                            raw_w.clamp(0.28, 0.90)
+                        } else {
+                            0.44
+                        }
+                    } else {
+                        0.44
+                    };
+
                     for (a, b) in chords {
                         let dist = (b - a).len();
                         if dist <= 1e-5 {
@@ -345,6 +361,7 @@ impl Toolpath {
                                 layer: layer_idx,
                                 feature,
                                 feedrate,
+                                width_mm,
                             });
                         } else {
                             let layer_idx = current_layer.unwrap_or(0);
@@ -358,6 +375,7 @@ impl Toolpath {
                                 layer: layer_idx,
                                 feature: FeatureKind::Travel,
                                 feedrate,
+                                width_mm: 0.0,
                             });
                         }
                     }

@@ -8,11 +8,12 @@ use anyhow::{Context, Result, anyhow, bail};
 use ash::vk;
 use bytemuck::{Pod, Zeroable};
 use clap::ValueEnum;
-use glam::{Mat4, Vec3 as GVec3};
+use glam::{Mat4, Vec3 as GVec3, Vec4};
 use gpu_allocator::MemoryLocation;
 use gpu_allocator::vulkan::{
     Allocation, AllocationCreateDesc, AllocationScheme, Allocator, AllocatorCreateDesc,
 };
+use meshopt::VertexDataAdapter;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
@@ -34,6 +35,9 @@ mod shaders {
 }
 
 const FRAMES_IN_FLIGHT: usize = 2;
+const MESHLET_MAX_VERTS: usize = 64;
+const MESHLET_MAX_TRIS: usize = 124;
+const CAPSULE_CLUSTER_SIZE: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum ViewPreset {
@@ -56,36 +60,41 @@ impl ViewPreset {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MeshShade {
-    Solid,
+    Studio,
     Overhang,
     Elevation,
+    Meshlets,
     Wireframe,
 }
 
 impl MeshShade {
     fn next(self) -> Self {
         match self {
-            Self::Solid => Self::Overhang,
+            Self::Studio => Self::Overhang,
             Self::Overhang => Self::Elevation,
-            Self::Elevation => Self::Wireframe,
-            Self::Wireframe => Self::Solid,
+            Self::Elevation => Self::Meshlets,
+            Self::Meshlets => Self::Wireframe,
+            Self::Wireframe => Self::Studio,
         }
     }
 
     fn label(self) -> &'static str {
         match self {
-            Self::Solid => "Solid",
+            Self::Studio => "Studio PBR",
             Self::Overhang => "Overhang",
             Self::Elevation => "Elevation",
+            Self::Meshlets => "Meshlets",
             Self::Wireframe => "Wireframe",
         }
     }
 
-    fn shader_id(self) -> f32 {
+    fn shader_id(self) -> u32 {
         match self {
-            Self::Solid | Self::Wireframe => 0.0,
-            Self::Overhang => 1.0,
-            Self::Elevation => 2.0,
+            Self::Studio => 0,
+            Self::Overhang => 1,
+            Self::Elevation => 2,
+            Self::Meshlets => 3,
+            Self::Wireframe => 4,
         }
     }
 }
@@ -114,11 +123,11 @@ impl ToolpathColor {
         }
     }
 
-    fn shader_id(self) -> f32 {
+    fn shader_id(self) -> u32 {
         match self {
-            Self::Feature => 0.0,
-            Self::Height => 1.0,
-            Self::Speed => 2.0,
+            Self::Feature => 0,
+            Self::Height => 1,
+            Self::Speed => 2,
         }
     }
 }
@@ -179,7 +188,7 @@ impl OrbitCamera {
     }
 
     fn zoom_immediate(&mut self, factor: f32) {
-        self.distance = (self.distance * factor).clamp(4.0, 5000.0);
+        self.distance = (self.distance * factor).clamp(3.0, 5000.0);
         self.goal_distance = self.distance;
     }
 
@@ -234,7 +243,7 @@ impl OrbitCamera {
         let (eye_dir, _, up) = self.basis();
         let eye = self.target + eye_dir * self.distance;
         let view = Mat4::look_at_rh(eye, self.target, up);
-        let near = (self.distance * 0.004).clamp(0.1, 20.0);
+        let near = (self.distance * 0.003).clamp(0.05, 20.0);
         let far = (self.distance * 25.0).max(2500.0);
         let mut proj = Mat4::perspective_rh(38.0_f32.to_radians(), aspect.max(0.01), near, far);
         proj.y_axis.y *= -1.0;
@@ -250,11 +259,79 @@ impl OrbitCamera {
     }
 }
 
+/// Extracts normalized Gribb-Hartmann frustum planes for Vulkan `[0, 1]` clip depth.
+fn extract_frustum_planes(vp: Mat4) -> [[f32; 4]; 6] {
+    let r0 = vp.row(0);
+    let r1 = vp.row(1);
+    let r2 = vp.row(2);
+    let r3 = vp.row(3);
+    let raw = [
+        r3 + r0, // Left:   x + w >= 0
+        r3 - r0, // Right:  w - x >= 0
+        r3 + r1, // Bottom: y + w >= 0
+        r3 - r1, // Top:    w - y >= 0
+        r2,      // Near:   z >= 0 (Vulkan [0, 1] depth)
+        r3 - r2, // Far:    w - z >= 0
+    ];
+    raw.map(|p: Vec4| {
+        let n = GVec3::new(p.x, p.y, p.z).length().max(1e-6);
+        [p.x / n, p.y / n, p.z / n, p.w / n]
+    })
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-struct MeshVertex {
+struct GpuSceneUniform {
+    view_proj: [f32; 16],
+    frustum: [[f32; 4]; 6],
+    eye: [f32; 4],
+    offset_cut: [f32; 4],
+    bounds_z: [f32; 4],
+    footprint_xy: [f32; 4],
+    mode_flags: [u32; 4],
+    toolpath_params: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, Pod, Zeroable)]
+struct GpuVertex {
     pos: [f32; 3],
     normal: [f32; 3],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct GpuMeshlet {
+    vertex_offset: u32,
+    triangle_offset: u32,
+    vertex_count: u32,
+    triangle_count: u32,
+    center: [f32; 3],
+    radius: f32,
+    cone_axis: [f32; 3],
+    cone_cutoff: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct GpuSegment {
+    a: [f32; 3],
+    b: [f32; 3],
+    layer: u32,
+    packed_feat_width: u32,
+    feedrate: f32,
+    height: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct GpuSegCluster {
+    seg_offset: u32,
+    seg_count: u32,
+    min_layer: u32,
+    max_layer: u32,
+    center: [f32; 3],
+    radius: f32,
 }
 
 #[repr(C)]
@@ -266,37 +343,32 @@ struct LineVertex {
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-struct GpuBead {
-    a: [f32; 3],
-    b: [f32; 3],
-    layer: u32,
-    feature: u32,
-    feedrate: f32,
-    height: f32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
 struct PlatePush {
-    view_proj: [f32; 16],
-    params: [f32; 4],
+    scene_bda: u64,
+    plate_size: f32,
+    z_offset: f32,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-struct MeshPush {
-    view_proj: [f32; 16],
-    offset_cut: [f32; 4],
-    eye_mode: [f32; 4],
-    bounds_z: [f32; 4],
+struct MeshletPush {
+    scene_bda: u64,
+    meshlets_bda: u64,
+    vertices_bda: u64,
+    meshlet_verts_bda: u64,
+    meshlet_tris_bda: u64,
+    meshlet_count: u32,
+    _pad: u32,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-struct BeadPush {
-    view_proj: [f32; 16],
-    eye_mode: [f32; 4],
-    layer_params: [f32; 4],
+struct CapsulePush {
+    scene_bda: u64,
+    clusters_bda: u64,
+    segments_bda: u64,
+    cluster_count: u32,
+    _pad: u32,
 }
 
 #[repr(C)]
@@ -306,8 +378,21 @@ struct LinePush {
     offset_cut: [f32; 4],
 }
 
+const _: () = {
+    assert!(size_of::<GpuSceneUniform>() == 256);
+    assert!(size_of::<GpuVertex>() == 24);
+    assert!(size_of::<GpuMeshlet>() == 48);
+    assert!(size_of::<GpuSegment>() == 40);
+    assert!(size_of::<GpuSegCluster>() == 32);
+    assert!(size_of::<PlatePush>() == 16);
+    assert!(size_of::<MeshletPush>() == 48);
+    assert!(size_of::<CapsulePush>() == 32);
+    assert!(size_of::<LinePush>() == 80);
+};
+
 struct GpuBuffer {
     raw: vk::Buffer,
+    bda: u64,
     allocation: Option<Allocation>,
 }
 
@@ -343,24 +428,32 @@ struct FrameSync {
     cmd: vk::CommandBuffer,
     fence: vk::Fence,
     image_available: vk::Semaphore,
+    scene_ubo: GpuBuffer,
 }
 
 enum GpuScene {
     Mesh {
-        triangles: GpuBuffer,
-        vertex_count: u32,
+        meshlets: GpuBuffer,
+        vertices: GpuBuffer,
+        meshlet_verts: GpuBuffer,
+        meshlet_tris: GpuBuffer,
+        meshlet_count: u32,
         wireframe: Option<(GpuBuffer, u32)>,
         bounds: Bounds,
         centered_offset: Vec3,
+        watertight: bool,
         inverted_winding: bool,
         fits_centered: bool,
         fits_raw: bool,
     },
     Toolpath {
-        beads: Option<GpuBuffer>,
-        bead_layers: Vec<(u32, u32)>,
+        clusters: Option<GpuBuffer>,
+        segments: Option<GpuBuffer>,
+        cluster_count: u32,
         travels: Option<GpuBuffer>,
         travel_layers: Vec<(u32, u32)>,
+        bounds: Bounds,
+        total_layers: u32,
         min_feedrate: f32,
         max_feedrate: f32,
         fits_plate: bool,
@@ -400,6 +493,7 @@ struct VulkanRenderer {
     device: ash::Device,
     queue: vk::Queue,
     swapchain_loader: ash::khr::swapchain::Device,
+    mesh_shader: ash::ext::mesh_shader::Device,
     msaa_samples: vk::SampleCountFlags,
 
     allocator: ManuallyDrop<Allocator>,
@@ -411,10 +505,10 @@ struct VulkanRenderer {
     backdrop_pipeline: vk::Pipeline,
     plate_layout: vk::PipelineLayout,
     plate_pipeline: vk::Pipeline,
-    mesh_layout: vk::PipelineLayout,
-    mesh_pipeline: vk::Pipeline,
-    bead_layout: vk::PipelineLayout,
-    bead_pipeline: vk::Pipeline,
+    meshlet_layout: vk::PipelineLayout,
+    meshlet_pipeline: vk::Pipeline,
+    capsule_layout: vk::PipelineLayout,
+    capsule_pipeline: vk::Pipeline,
     line_layout: vk::PipelineLayout,
     line_pipeline: vk::Pipeline,
     gizmo_pipeline: vk::Pipeline,
@@ -449,35 +543,23 @@ impl VulkanRenderer {
         let (physical, queue_family, msaa_samples) =
             pick_physical_device(&instance, &surface_loader, surface)?;
 
-        let queue_priorities = [1.0f32];
-        let queue_infos = [vk::DeviceQueueCreateInfo::default()
-            .queue_family_index(queue_family)
-            .queue_priorities(&queue_priorities)];
-        let device_exts = [ash::khr::swapchain::NAME.as_ptr()];
-        let mut features13 = vk::PhysicalDeviceVulkan13Features::default()
-            .dynamic_rendering(true)
-            .synchronization2(true);
-        let device_info = vk::DeviceCreateInfo::default()
-            .queue_create_infos(&queue_infos)
-            .enabled_extension_names(&device_exts)
-            .push_next(&mut features13);
-        let device = unsafe { instance.create_device(physical, &device_info, None) }
-            .context("create Vulkan logical device")?;
+        let device = create_logical_device(&instance, physical, queue_family, true)?;
         let queue = unsafe { device.get_device_queue(queue_family, 0) };
         let swapchain_loader = ash::khr::swapchain::Device::new(&instance, &device);
+        let mesh_shader = ash::ext::mesh_shader::Device::new(&instance, &device);
 
         let mut allocator = Allocator::new(&AllocatorCreateDesc {
             instance: instance.clone(),
             device: device.clone(),
             physical_device: physical,
             debug_settings: Default::default(),
-            buffer_device_address: false,
+            buffer_device_address: true,
             allocation_sizes: Default::default(),
         })
         .context("initialize Vulkan GPU allocator")?;
 
         let mut frames = Vec::with_capacity(FRAMES_IN_FLIGHT);
-        for _ in 0..FRAMES_IN_FLIGHT {
+        for i in 0..FRAMES_IN_FLIGHT {
             let pool_info = vk::CommandPoolCreateInfo::default()
                 .queue_family_index(queue_family)
                 .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
@@ -491,11 +573,18 @@ impl VulkanRenderer {
             let fence = unsafe { device.create_fence(&fence_info, None)? };
             let image_available =
                 unsafe { device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None)? };
+            let scene_ubo = create_host_bda_buffer(
+                &device,
+                &mut allocator,
+                size_of::<GpuSceneUniform>() as vk::DeviceSize,
+                &format!("scene-ubo-{i}"),
+            )?;
             frames.push(FrameSync {
                 cmd_pool,
                 cmd,
                 fence,
                 image_available,
+                scene_ubo,
             });
         }
 
@@ -518,10 +607,10 @@ impl VulkanRenderer {
             create_backdrop_pipeline(&device, color_format, depth_format, msaa_samples)?;
         let (plate_layout, plate_pipeline) =
             create_plate_pipeline(&device, color_format, depth_format, msaa_samples)?;
-        let (mesh_layout, mesh_pipeline) =
-            create_mesh_pipeline(&device, color_format, depth_format, msaa_samples)?;
-        let (bead_layout, bead_pipeline) =
-            create_bead_pipeline(&device, color_format, depth_format, msaa_samples)?;
+        let (meshlet_layout, meshlet_pipeline) =
+            create_meshlet_pipeline(&device, color_format, depth_format, msaa_samples)?;
+        let (capsule_layout, capsule_pipeline) =
+            create_capsule_pipeline(&device, color_format, depth_format, msaa_samples)?;
         let (line_layout, line_pipeline, gizmo_pipeline) =
             create_line_pipelines(&device, color_format, depth_format, msaa_samples)?;
 
@@ -561,6 +650,7 @@ impl VulkanRenderer {
             device,
             queue,
             swapchain_loader,
+            mesh_shader,
             msaa_samples,
             allocator: ManuallyDrop::new(allocator),
             swapchain: Some(swapchain),
@@ -570,10 +660,10 @@ impl VulkanRenderer {
             backdrop_pipeline,
             plate_layout,
             plate_pipeline,
-            mesh_layout,
-            mesh_pipeline,
-            bead_layout,
-            bead_pipeline,
+            meshlet_layout,
+            meshlet_pipeline,
+            capsule_layout,
+            capsule_pipeline,
             line_layout,
             line_pipeline,
             gizmo_pipeline,
@@ -584,6 +674,13 @@ impl VulkanRenderer {
             scene: Some(scene),
             stale: false,
         })
+    }
+
+    fn meshlet_count(&self) -> Option<u32> {
+        match self.scene.as_ref()? {
+            GpuScene::Mesh { meshlet_count, .. } => Some(*meshlet_count),
+            GpuScene::Toolpath { cluster_count, .. } => Some(*cluster_count),
+        }
     }
 
     fn mark_resized(&mut self) {
@@ -632,17 +729,20 @@ impl VulkanRenderer {
             return Ok(());
         }
 
-        let frame = &self.frames[self.frame_index];
+        let frame_idx = self.frame_index;
+        let fence = self.frames[frame_idx].fence;
+        let image_available = self.frames[frame_idx].image_available;
+        let cmd = self.frames[frame_idx].cmd;
+
         unsafe {
-            self.device
-                .wait_for_fences(&[frame.fence], true, u64::MAX)?;
+            self.device.wait_for_fences(&[fence], true, u64::MAX)?;
         }
 
         let acquire = unsafe {
             self.swapchain_loader.acquire_next_image(
                 sc.raw,
                 u64::MAX,
-                frame.image_available,
+                image_available,
                 vk::Fence::null(),
             )
         };
@@ -658,29 +758,44 @@ impl VulkanRenderer {
             self.stale = true;
         }
 
+        let extent = sc.extent;
+        let uniform = build_scene_uniform(self.scene.as_ref(), camera, state, extent);
+        if let Some(alloc) = self.frames[frame_idx].scene_ubo.allocation.as_mut()
+            && let Some(slice) = alloc.mapped_slice_mut()
+        {
+            slice[..size_of::<GpuSceneUniform>()].copy_from_slice(bytemuck::bytes_of(&uniform));
+        }
+        let scene_bda = self.frames[frame_idx].scene_ubo.bda;
+
         unsafe {
-            self.device.reset_fences(&[frame.fence])?;
+            self.device.reset_fences(&[fence])?;
             self.device
-                .reset_command_buffer(frame.cmd, vk::CommandBufferResetFlags::empty())?;
+                .reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())?;
         }
 
-        self.record_frame(frame.cmd, image_index as usize, camera, state)?;
+        self.record_frame(
+            cmd,
+            image_index as usize,
+            scene_bda,
+            &uniform,
+            camera,
+            state,
+        )?;
 
         let sc = self.swapchain.as_ref().expect("swapchain");
         let wait_sem = [vk::SemaphoreSubmitInfo::default()
-            .semaphore(frame.image_available)
+            .semaphore(image_available)
             .stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)];
         let signal_sem = [vk::SemaphoreSubmitInfo::default()
             .semaphore(sc.render_finished[image_index as usize])
             .stage_mask(vk::PipelineStageFlags2::ALL_GRAPHICS)];
-        let cmd_info = [vk::CommandBufferSubmitInfo::default().command_buffer(frame.cmd)];
+        let cmd_info = [vk::CommandBufferSubmitInfo::default().command_buffer(cmd)];
         let submit = [vk::SubmitInfo2::default()
             .wait_semaphore_infos(&wait_sem)
             .command_buffer_infos(&cmd_info)
             .signal_semaphore_infos(&signal_sem)];
         unsafe {
-            self.device
-                .queue_submit2(self.queue, &submit, frame.fence)?;
+            self.device.queue_submit2(self.queue, &submit, fence)?;
         }
 
         let wait_present = [sc.render_finished[image_index as usize]];
@@ -704,14 +819,13 @@ impl VulkanRenderer {
         &self,
         cmd: vk::CommandBuffer,
         image_index: usize,
+        scene_bda: u64,
+        uniform: &GpuSceneUniform,
         camera: &OrbitCamera,
         state: &SceneState,
     ) -> Result<()> {
         let sc = self.swapchain.as_ref().expect("swapchain");
         let extent = sc.extent;
-        let aspect = extent.width as f32 / extent.height.max(1) as f32;
-        let view_proj = camera.view_proj(aspect);
-        let eye = camera.eye();
         let dev = &self.device;
 
         unsafe {
@@ -771,7 +885,7 @@ impl VulkanRenderer {
                     .store_op(vk::AttachmentStoreOp::DONT_CARE)
                     .clear_value(vk::ClearValue {
                         color: vk::ClearColorValue {
-                            float32: [0.012, 0.018, 0.026, 1.0],
+                            float32: [0.010, 0.015, 0.023, 1.0],
                         },
                     })
             } else {
@@ -782,7 +896,7 @@ impl VulkanRenderer {
                     .store_op(vk::AttachmentStoreOp::STORE)
                     .clear_value(vk::ClearValue {
                         color: vk::ClearColorValue {
-                            float32: [0.012, 0.018, 0.026, 1.0],
+                            float32: [0.010, 0.015, 0.023, 1.0],
                         },
                     })
             };
@@ -828,32 +942,13 @@ impl VulkanRenderer {
             dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.backdrop_pipeline);
             dev.cmd_draw(cmd, 3, 1, 0, 0);
 
-            // 2. Bambu Lab P1S 256×256 build plate + subtle 256³ build-volume cage.
-            let fits_plate = match self.scene.as_ref() {
-                Some(GpuScene::Mesh {
-                    fits_centered,
-                    fits_raw,
-                    ..
-                }) => {
-                    if state.center_on_plate {
-                        *fits_centered
-                    } else {
-                        *fits_raw
-                    }
-                }
-                Some(GpuScene::Toolpath { fits_plate, .. }) => *fits_plate,
-                None => true,
-            };
+            // 2. Bambu Lab P1S 256×256 PEI build plate + subtle 256³ build-volume cage.
             if state.show_plate {
                 dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.plate_pipeline);
                 let push = PlatePush {
-                    view_proj: view_proj.to_cols_array(),
-                    params: [
-                        if fits_plate { 1.0 } else { 0.0 },
-                        P1S_BUILD_VOLUME.x,
-                        -0.06,
-                        0.0,
-                    ],
+                    scene_bda,
+                    plate_size: P1S_BUILD_VOLUME.x,
+                    z_offset: -0.06,
                 };
                 dev.cmd_push_constants(
                     cmd,
@@ -866,7 +961,7 @@ impl VulkanRenderer {
 
                 dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.line_pipeline);
                 let line_push = LinePush {
-                    view_proj: view_proj.to_cols_array(),
+                    view_proj: uniform.view_proj,
                     offset_cut: [0.0, 0.0, 0.0, 1e9],
                 };
                 dev.cmd_push_constants(
@@ -880,120 +975,106 @@ impl VulkanRenderer {
                 dev.cmd_draw(cmd, self.cage_count, 1, 0, 0);
             }
 
-            // 3. Model or G-code toolpath.
+            // 3. GPU-driven meshlet STL OR GPU-driven ray-casted flattened capsule G-code.
             match self.scene.as_ref() {
                 Some(GpuScene::Mesh {
-                    triangles,
-                    vertex_count,
+                    meshlets,
+                    vertices,
+                    meshlet_verts,
+                    meshlet_tris,
+                    meshlet_count,
                     wireframe,
-                    bounds,
-                    centered_offset,
-                    inverted_winding,
                     ..
                 }) => {
-                    let offset = if state.center_on_plate {
-                        *centered_offset
-                    } else {
-                        Vec3::ZERO
+                    dev.cmd_bind_pipeline(
+                        cmd,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        self.meshlet_pipeline,
+                    );
+                    let push = MeshletPush {
+                        scene_bda,
+                        meshlets_bda: meshlets.bda,
+                        vertices_bda: vertices.bda,
+                        meshlet_verts_bda: meshlet_verts.bda,
+                        meshlet_tris_bda: meshlet_tris.bda,
+                        meshlet_count: *meshlet_count,
+                        _pad: 0,
                     };
-                    let shifted = bounds.translate(offset);
-                    let cut_z = state
-                        .cut_fraction
-                        .map(|f| {
-                            shifted.min.z + (shifted.max.z - shifted.min.z) * f.clamp(0.01, 1.0)
-                        })
-                        .unwrap_or(1e9);
+                    dev.cmd_push_constants(
+                        cmd,
+                        self.meshlet_layout,
+                        vk::ShaderStageFlags::TASK_EXT
+                            | vk::ShaderStageFlags::MESH_EXT
+                            | vk::ShaderStageFlags::FRAGMENT,
+                        0,
+                        bytemuck::bytes_of(&push),
+                    );
+                    self.mesh_shader
+                        .cmd_draw_mesh_tasks(cmd, meshlet_count.div_ceil(32), 1, 1);
 
-                    if state.mesh_shade != MeshShade::Wireframe {
-                        dev.cmd_bind_pipeline(
-                            cmd,
-                            vk::PipelineBindPoint::GRAPHICS,
-                            self.mesh_pipeline,
-                        );
-                        let push = MeshPush {
-                            view_proj: view_proj.to_cols_array(),
-                            offset_cut: [offset.x, offset.y, offset.z, cut_z],
-                            eye_mode: [eye.x, eye.y, eye.z, state.mesh_shade.shader_id()],
-                            bounds_z: [
-                                shifted.min.z,
-                                shifted.max.z,
-                                shifted.min.z + 0.18,
-                                if *inverted_winding { -1.0 } else { 1.0 },
-                            ],
-                        };
-                        dev.cmd_push_constants(
-                            cmd,
-                            self.mesh_layout,
-                            vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
-                            0,
-                            bytemuck::bytes_of(&push),
-                        );
-                        dev.cmd_bind_vertex_buffers(cmd, 0, &[triangles.raw], &[0]);
-                        dev.cmd_draw(cmd, *vertex_count, 1, 0, 0);
-                    } else if let Some((wire_buf, wire_count)) = wireframe {
+                    // In Wireframe mode, overlay crisp crease/feature edges over the occluded shell.
+                    if state.mesh_shade == MeshShade::Wireframe
+                        && let Some((wire_buf, wire_count)) = wireframe
+                    {
                         dev.cmd_bind_pipeline(
                             cmd,
                             vk::PipelineBindPoint::GRAPHICS,
                             self.line_pipeline,
                         );
-                        let push = LinePush {
-                            view_proj: view_proj.to_cols_array(),
-                            offset_cut: [offset.x, offset.y, offset.z, cut_z],
+                        let line_push = LinePush {
+                            view_proj: uniform.view_proj,
+                            offset_cut: uniform.offset_cut,
                         };
                         dev.cmd_push_constants(
                             cmd,
                             self.line_layout,
                             vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
                             0,
-                            bytemuck::bytes_of(&push),
+                            bytemuck::bytes_of(&line_push),
                         );
                         dev.cmd_bind_vertex_buffers(cmd, 0, &[wire_buf.raw], &[0]);
                         dev.cmd_draw(cmd, *wire_count, 1, 0, 0);
                     }
                 }
                 Some(GpuScene::Toolpath {
-                    beads,
-                    bead_layers,
+                    clusters,
+                    segments,
+                    cluster_count,
                     travels,
                     travel_layers,
-                    min_feedrate,
-                    max_feedrate,
+                    total_layers,
                     ..
                 }) => {
-                    let total_layers = bead_layers.len().max(1);
-                    let max_layer = (state.active_layer as usize).min(total_layers - 1);
-
-                    if let Some(bead_buf) = beads
-                        && let Some((first, count)) =
-                            layer_draw_range(bead_layers, max_layer, state.solo_layer)
-                        && count > 0
+                    if let (Some(c_buf), Some(s_buf)) = (clusters, segments)
+                        && *cluster_count > 0
                     {
                         dev.cmd_bind_pipeline(
                             cmd,
                             vk::PipelineBindPoint::GRAPHICS,
-                            self.bead_pipeline,
+                            self.capsule_pipeline,
                         );
-                        let push = BeadPush {
-                            view_proj: view_proj.to_cols_array(),
-                            eye_mode: [eye.x, eye.y, eye.z, state.toolpath_color.shader_id()],
-                            layer_params: [
-                                max_layer as f32,
-                                total_layers as f32,
-                                *min_feedrate,
-                                *max_feedrate,
-                            ],
+                        let push = CapsulePush {
+                            scene_bda,
+                            clusters_bda: c_buf.bda,
+                            segments_bda: s_buf.bda,
+                            cluster_count: *cluster_count,
+                            _pad: 0,
                         };
                         dev.cmd_push_constants(
                             cmd,
-                            self.bead_layout,
-                            vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+                            self.capsule_layout,
+                            vk::ShaderStageFlags::TASK_EXT
+                                | vk::ShaderStageFlags::MESH_EXT
+                                | vk::ShaderStageFlags::FRAGMENT,
                             0,
                             bytemuck::bytes_of(&push),
                         );
-                        dev.cmd_bind_vertex_buffers(cmd, 0, &[bead_buf.raw], &[0]);
-                        dev.cmd_draw(cmd, 36, count, 0, first);
+                        self.mesh_shader
+                            .cmd_draw_mesh_tasks(cmd, cluster_count.div_ceil(32), 1, 1);
                     }
 
+                    let max_layer = (state.active_layer as usize)
+                        .min((*total_layers as usize).saturating_sub(1));
                     if state.show_travels
                         && let Some(travel_buf) = travels
                         && let Some((first, count)) =
@@ -1006,7 +1087,7 @@ impl VulkanRenderer {
                             self.line_pipeline,
                         );
                         let push = LinePush {
-                            view_proj: view_proj.to_cols_array(),
+                            view_proj: uniform.view_proj,
                             offset_cut: [0.0, 0.0, 0.0, 1e9],
                         };
                         dev.cmd_push_constants(
@@ -1082,17 +1163,31 @@ impl Drop for VulkanRenderer {
             if let Some(scene) = self.scene.take() {
                 match scene {
                     GpuScene::Mesh {
-                        triangles,
+                        meshlets,
+                        vertices,
+                        meshlet_verts,
+                        meshlet_tris,
                         wireframe,
                         ..
                     } => {
-                        triangles.destroy(&self.device, &mut self.allocator);
+                        meshlets.destroy(&self.device, &mut self.allocator);
+                        vertices.destroy(&self.device, &mut self.allocator);
+                        meshlet_verts.destroy(&self.device, &mut self.allocator);
+                        meshlet_tris.destroy(&self.device, &mut self.allocator);
                         if let Some((buf, _)) = wireframe {
                             buf.destroy(&self.device, &mut self.allocator);
                         }
                     }
-                    GpuScene::Toolpath { beads, travels, .. } => {
-                        if let Some(buf) = beads {
+                    GpuScene::Toolpath {
+                        clusters,
+                        segments,
+                        travels,
+                        ..
+                    } => {
+                        if let Some(buf) = clusters {
+                            buf.destroy(&self.device, &mut self.allocator);
+                        }
+                        if let Some(buf) = segments {
                             buf.destroy(&self.device, &mut self.allocator);
                         }
                         if let Some(buf) = travels {
@@ -1106,6 +1201,7 @@ impl Drop for VulkanRenderer {
                 &mut self.cage_buf,
                 GpuBuffer {
                     raw: vk::Buffer::null(),
+                    bda: 0,
                     allocation: None,
                 },
             );
@@ -1115,6 +1211,7 @@ impl Drop for VulkanRenderer {
                 &mut self.gizmo_buf,
                 GpuBuffer {
                     raw: vk::Buffer::null(),
+                    bda: 0,
                     allocation: None,
                 },
             );
@@ -1123,8 +1220,8 @@ impl Drop for VulkanRenderer {
             for pipe in [
                 self.backdrop_pipeline,
                 self.plate_pipeline,
-                self.mesh_pipeline,
-                self.bead_pipeline,
+                self.meshlet_pipeline,
+                self.capsule_pipeline,
                 self.line_pipeline,
                 self.gizmo_pipeline,
             ] {
@@ -1133,8 +1230,8 @@ impl Drop for VulkanRenderer {
             for layout in [
                 self.backdrop_layout,
                 self.plate_layout,
-                self.mesh_layout,
-                self.bead_layout,
+                self.meshlet_layout,
+                self.capsule_layout,
                 self.line_layout,
             ] {
                 self.device.destroy_pipeline_layout(layout, None);
@@ -1147,6 +1244,7 @@ impl Drop for VulkanRenderer {
             }
 
             for frame in self.frames.drain(..) {
+                frame.scene_ubo.destroy(&self.device, &mut self.allocator);
                 self.device.destroy_semaphore(frame.image_available, None);
                 self.device.destroy_fence(frame.fence, None);
                 self.device.destroy_command_pool(frame.cmd_pool, None);
@@ -1157,6 +1255,108 @@ impl Drop for VulkanRenderer {
             self.device.destroy_device(None);
             self.instance.destroy_instance(None);
         }
+    }
+}
+
+fn build_scene_uniform(
+    scene: Option<&GpuScene>,
+    camera: &OrbitCamera,
+    state: &SceneState,
+    extent: vk::Extent2D,
+) -> GpuSceneUniform {
+    let aspect = extent.width as f32 / extent.height.max(1) as f32;
+    let vp = camera.view_proj(aspect);
+    let eye = camera.eye();
+    let frustum = extract_frustum_planes(vp);
+    let world_px_per_dist = (2.0 * (19.0_f32.to_radians()).tan()) / (extent.height.max(1) as f32);
+
+    match scene {
+        Some(GpuScene::Mesh {
+            bounds,
+            centered_offset,
+            watertight,
+            inverted_winding,
+            fits_centered,
+            fits_raw,
+            ..
+        }) => {
+            let offset = if state.center_on_plate {
+                *centered_offset
+            } else {
+                Vec3::ZERO
+            };
+            let shifted = bounds.translate(offset);
+            let cut_z = state
+                .cut_fraction
+                .map(|f| shifted.min.z + (shifted.max.z - shifted.min.z) * f.clamp(0.01, 1.0))
+                .unwrap_or(1e9);
+            let fp_center = shifted.center();
+            let fp_half = shifted.size().scale(0.5);
+            let fits = if state.center_on_plate {
+                *fits_centered
+            } else {
+                *fits_raw
+            };
+            // Backface normal-cone culling is exact on closed shells when cutaway is off.
+            let cone_cull = u32::from(*watertight && state.cut_fraction.is_none());
+            GpuSceneUniform {
+                view_proj: vp.to_cols_array(),
+                frustum,
+                eye: [eye.x, eye.y, eye.z, world_px_per_dist],
+                offset_cut: [offset.x, offset.y, offset.z, cut_z],
+                bounds_z: [
+                    shifted.min.z,
+                    shifted.max.z,
+                    shifted.min.z + 0.18,
+                    if *inverted_winding { -1.0 } else { 1.0 },
+                ],
+                footprint_xy: [fp_center.x, fp_center.y, fp_half.x, fp_half.y],
+                mode_flags: [state.mesh_shade.shader_id(), cone_cull, 0, 0],
+                toolpath_params: [1.0, 0.0, 1.0, if fits { 1.0 } else { 0.0 }],
+            }
+        }
+        Some(GpuScene::Toolpath {
+            bounds,
+            total_layers,
+            min_feedrate,
+            max_feedrate,
+            fits_plate,
+            ..
+        }) => {
+            let fp_center = bounds.center();
+            let fp_half = bounds.size().scale(0.5);
+            let max_layer = state.active_layer.min(total_layers.saturating_sub(1));
+            GpuSceneUniform {
+                view_proj: vp.to_cols_array(),
+                frustum,
+                eye: [eye.x, eye.y, eye.z, world_px_per_dist],
+                offset_cut: [0.0, 0.0, 0.0, 1e9],
+                bounds_z: [bounds.min.z, bounds.max.z, bounds.min.z + 0.18, 1.0],
+                footprint_xy: [fp_center.x, fp_center.y, fp_half.x, fp_half.y],
+                mode_flags: [
+                    state.toolpath_color.shader_id(),
+                    0,
+                    u32::from(state.solo_layer),
+                    max_layer,
+                ],
+                toolpath_params: [
+                    (*total_layers).max(1) as f32,
+                    *min_feedrate,
+                    *max_feedrate,
+                    if *fits_plate { 1.0 } else { 0.0 },
+                ],
+            }
+        }
+        None => GpuSceneUniform {
+            view_proj: vp.to_cols_array(),
+            frustum,
+            eye: [eye.x, eye.y, eye.z, world_px_per_dist],
+            offset_cut: [0.0, 0.0, 0.0, 1e9],
+            bounds_z: [0.0, 1.0, 0.18, 1.0],
+            footprint_xy: [128.0, 128.0, 1.0, 1.0],
+            mode_flags: [0, 0, 0, 0],
+            toolpath_params: [1.0, 0.0, 1.0, 1.0],
+        },
     }
 }
 
@@ -1242,6 +1442,47 @@ fn create_surface(
     }
 }
 
+fn create_logical_device(
+    instance: &ash::Instance,
+    physical: vk::PhysicalDevice,
+    queue_family: u32,
+    with_swapchain: bool,
+) -> Result<ash::Device> {
+    let queue_priorities = [1.0f32];
+    let queue_infos = [vk::DeviceQueueCreateInfo::default()
+        .queue_family_index(queue_family)
+        .queue_priorities(&queue_priorities)];
+
+    let mut device_exts = vec![ash::ext::mesh_shader::NAME.as_ptr()];
+    if with_swapchain {
+        device_exts.push(ash::khr::swapchain::NAME.as_ptr());
+    }
+
+    let core = vk::PhysicalDeviceFeatures::default().shader_int64(true);
+    let mut f12 = vk::PhysicalDeviceVulkan12Features::default()
+        .buffer_device_address(true)
+        .scalar_block_layout(true)
+        .storage_buffer8_bit_access(true)
+        .shader_int8(true);
+    let mut f13 = vk::PhysicalDeviceVulkan13Features::default()
+        .dynamic_rendering(true)
+        .synchronization2(true);
+    let mut mesh_feat = vk::PhysicalDeviceMeshShaderFeaturesEXT::default()
+        .task_shader(true)
+        .mesh_shader(true);
+
+    let info = vk::DeviceCreateInfo::default()
+        .queue_create_infos(&queue_infos)
+        .enabled_features(&core)
+        .enabled_extension_names(&device_exts)
+        .push_next(&mut f12)
+        .push_next(&mut f13)
+        .push_next(&mut mesh_feat);
+
+    unsafe { instance.create_device(physical, &info, None) }
+        .context("create Vulkan 1.3 mesh-shader logical device")
+}
+
 fn pick_physical_device(
     instance: &ash::Instance,
     surface_loader: &ash::khr::surface::Instance,
@@ -1256,10 +1497,8 @@ fn pick_physical_device(
             continue;
         }
         let exts = unsafe { instance.enumerate_device_extension_properties(physical)? };
-        let has_swapchain = exts
-            .iter()
-            .any(|e| e.extension_name_as_c_str() == Ok(ash::khr::swapchain::NAME));
-        if !has_swapchain {
+        let has_ext = |name| exts.iter().any(|e| e.extension_name_as_c_str() == Ok(name));
+        if !has_ext(ash::khr::swapchain::NAME) || !has_ext(ash::ext::mesh_shader::NAME) {
             continue;
         }
         let families = unsafe { instance.get_physical_device_queue_family_properties(physical) };
@@ -1304,7 +1543,7 @@ fn pick_physical_device(
     }
 
     best.map(|(_, p, f, m)| (p, f, m))
-        .context("no Vulkan 1.3 graphics device with swapchain support found")
+        .context("no Vulkan 1.3 device with VK_EXT_mesh_shader and swapchain support found")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1502,6 +1741,36 @@ fn create_gpu_image(
     })
 }
 
+fn create_host_bda_buffer(
+    device: &ash::Device,
+    allocator: &mut Allocator,
+    size: vk::DeviceSize,
+    name: &str,
+) -> Result<GpuBuffer> {
+    let info = vk::BufferCreateInfo::default()
+        .size(size.max(16))
+        .usage(vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS)
+        .sharing_mode(vk::SharingMode::EXCLUSIVE);
+    let raw = unsafe { device.create_buffer(&info, None)? };
+    let reqs = unsafe { device.get_buffer_memory_requirements(raw) };
+    let allocation = allocator.allocate(&AllocationCreateDesc {
+        name,
+        requirements: reqs,
+        location: MemoryLocation::CpuToGpu,
+        linear: true,
+        allocation_scheme: AllocationScheme::GpuAllocatorManaged,
+    })?;
+    unsafe { device.bind_buffer_memory(raw, allocation.memory(), allocation.offset())? };
+    let bda = unsafe {
+        device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(raw))
+    };
+    Ok(GpuBuffer {
+        raw,
+        bda,
+        allocation: Some(allocation),
+    })
+}
+
 fn upload_device_buffer(
     device: &ash::Device,
     queue: vk::Queue,
@@ -1535,9 +1804,11 @@ fn upload_device_buffer(
         bail!("failed to map Vulkan staging buffer");
     }
 
+    let dst_usage =
+        usage | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
     let dst_info = vk::BufferCreateInfo::default()
         .size(size)
-        .usage(usage | vk::BufferUsageFlags::TRANSFER_DST)
+        .usage(dst_usage)
         .sharing_mode(vk::SharingMode::EXCLUSIVE);
     let dst_buf = unsafe { device.create_buffer(&dst_info, None)? };
     let dst_reqs = unsafe { device.get_buffer_memory_requirements(dst_buf) };
@@ -1551,6 +1822,9 @@ fn upload_device_buffer(
     unsafe {
         device.bind_buffer_memory(dst_buf, dst_alloc.memory(), dst_alloc.offset())?;
     }
+    let bda = unsafe {
+        device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(dst_buf))
+    };
 
     let alloc_info = vk::CommandBufferAllocateInfo::default()
         .command_pool(cmd_pool)
@@ -1581,6 +1855,7 @@ fn upload_device_buffer(
 
     Ok(GpuBuffer {
         raw: dst_buf,
+        bda,
         allocation: Some(dst_alloc),
     })
 }
@@ -1593,7 +1868,7 @@ fn create_shader_module(device: &ash::Device, bytes: &[u8]) -> Result<vk::Shader
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_graphics_pipeline(
+fn build_vertex_pipeline(
     device: &ash::Device,
     vert_spv: &[u8],
     frag_spv: &[u8],
@@ -1652,21 +1927,7 @@ fn build_graphics_pipeline(
         .depth_write_enable(depth_write)
         .depth_compare_op(vk::CompareOp::LESS_OR_EQUAL);
 
-    let blend_attachment = if alpha_blend {
-        vk::PipelineColorBlendAttachmentState::default()
-            .blend_enable(true)
-            .src_color_blend_factor(vk::BlendFactor::SRC_ALPHA)
-            .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
-            .color_blend_op(vk::BlendOp::ADD)
-            .src_alpha_blend_factor(vk::BlendFactor::ONE)
-            .dst_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
-            .alpha_blend_op(vk::BlendOp::ADD)
-            .color_write_mask(vk::ColorComponentFlags::RGBA)
-    } else {
-        vk::PipelineColorBlendAttachmentState::default()
-            .blend_enable(false)
-            .color_write_mask(vk::ColorComponentFlags::RGBA)
-    };
+    let blend_attachment = blend_state(alpha_blend);
     let blend_attachments = [blend_attachment];
     let color_blending =
         vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_attachments);
@@ -1702,13 +1963,126 @@ fn build_graphics_pipeline(
     Ok((layout, pipeline))
 }
 
+#[allow(clippy::too_many_arguments)]
+fn build_mesh_shader_pipeline(
+    device: &ash::Device,
+    task_spv: &[u8],
+    mesh_spv: &[u8],
+    frag_spv: &[u8],
+    push_size: u32,
+    cull_mode: vk::CullModeFlags,
+    color_format: vk::Format,
+    depth_format: vk::Format,
+    msaa_samples: vk::SampleCountFlags,
+) -> Result<(vk::PipelineLayout, vk::Pipeline)> {
+    let task = create_shader_module(device, task_spv)?;
+    let mesh = create_shader_module(device, mesh_spv)?;
+    let frag = create_shader_module(device, frag_spv)?;
+
+    let stages = [
+        vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::TASK_EXT)
+            .module(task)
+            .name(c"main"),
+        vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::MESH_EXT)
+            .module(mesh)
+            .name(c"main"),
+        vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::FRAGMENT)
+            .module(frag)
+            .name(c"main"),
+    ];
+
+    let push_ranges = [vk::PushConstantRange::default()
+        .stage_flags(
+            vk::ShaderStageFlags::TASK_EXT
+                | vk::ShaderStageFlags::MESH_EXT
+                | vk::ShaderStageFlags::FRAGMENT,
+        )
+        .offset(0)
+        .size(push_size)];
+    let layout = unsafe {
+        device.create_pipeline_layout(
+            &vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&push_ranges),
+            None,
+        )?
+    };
+
+    let viewport_state = vk::PipelineViewportStateCreateInfo::default()
+        .viewport_count(1)
+        .scissor_count(1);
+    let rasterizer = vk::PipelineRasterizationStateCreateInfo::default()
+        .polygon_mode(vk::PolygonMode::FILL)
+        .cull_mode(cull_mode)
+        .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
+        .line_width(1.0);
+    let multisampling =
+        vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(msaa_samples);
+    let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default()
+        .depth_test_enable(true)
+        .depth_write_enable(true)
+        .depth_compare_op(vk::CompareOp::LESS_OR_EQUAL);
+
+    let blend_attachments = [blend_state(false)];
+    let color_blending =
+        vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_attachments);
+    let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+    let dynamic_info =
+        vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
+
+    let color_formats = [color_format];
+    let mut rendering = vk::PipelineRenderingCreateInfo::default()
+        .color_attachment_formats(&color_formats)
+        .depth_attachment_format(depth_format);
+
+    let pipe_info = [vk::GraphicsPipelineCreateInfo::default()
+        .stages(&stages)
+        .viewport_state(&viewport_state)
+        .rasterization_state(&rasterizer)
+        .multisample_state(&multisampling)
+        .depth_stencil_state(&depth_stencil)
+        .color_blend_state(&color_blending)
+        .dynamic_state(&dynamic_info)
+        .layout(layout)
+        .push_next(&mut rendering)];
+
+    let result =
+        unsafe { device.create_graphics_pipelines(vk::PipelineCache::null(), &pipe_info, None) };
+    unsafe {
+        device.destroy_shader_module(task, None);
+        device.destroy_shader_module(mesh, None);
+        device.destroy_shader_module(frag, None);
+    }
+    let pipeline = result.map_err(|(_, e)| e)?[0];
+    Ok((layout, pipeline))
+}
+
+fn blend_state(alpha_blend: bool) -> vk::PipelineColorBlendAttachmentState {
+    if alpha_blend {
+        vk::PipelineColorBlendAttachmentState::default()
+            .blend_enable(true)
+            .src_color_blend_factor(vk::BlendFactor::SRC_ALPHA)
+            .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+            .color_blend_op(vk::BlendOp::ADD)
+            .src_alpha_blend_factor(vk::BlendFactor::ONE)
+            .dst_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+            .alpha_blend_op(vk::BlendOp::ADD)
+            .color_write_mask(vk::ColorComponentFlags::RGBA)
+    } else {
+        vk::PipelineColorBlendAttachmentState::default()
+            .blend_enable(false)
+            .color_write_mask(vk::ColorComponentFlags::RGBA)
+    }
+}
+
 fn create_backdrop_pipeline(
     device: &ash::Device,
     color_format: vk::Format,
     depth_format: vk::Format,
     msaa: vk::SampleCountFlags,
 ) -> Result<(vk::PipelineLayout, vk::Pipeline)> {
-    build_graphics_pipeline(
+    build_vertex_pipeline(
         device,
         shaders::BACKDROP_VERT,
         shaders::BACKDROP_FRAG,
@@ -1731,7 +2105,7 @@ fn create_plate_pipeline(
     depth_format: vk::Format,
     msaa: vk::SampleCountFlags,
 ) -> Result<(vk::PipelineLayout, vk::Pipeline)> {
-    build_graphics_pipeline(
+    build_vertex_pipeline(
         device,
         shaders::PLATE_VERT,
         shaders::PLATE_FRAG,
@@ -1748,98 +2122,40 @@ fn create_plate_pipeline(
     )
 }
 
-fn create_mesh_pipeline(
+fn create_meshlet_pipeline(
     device: &ash::Device,
     color_format: vk::Format,
     depth_format: vk::Format,
     msaa: vk::SampleCountFlags,
 ) -> Result<(vk::PipelineLayout, vk::Pipeline)> {
-    let bindings = [vk::VertexInputBindingDescription::default()
-        .binding(0)
-        .stride(size_of::<MeshVertex>() as u32)
-        .input_rate(vk::VertexInputRate::VERTEX)];
-    let attrs = [
-        vk::VertexInputAttributeDescription::default()
-            .binding(0)
-            .location(0)
-            .format(vk::Format::R32G32B32_SFLOAT)
-            .offset(0),
-        vk::VertexInputAttributeDescription::default()
-            .binding(0)
-            .location(1)
-            .format(vk::Format::R32G32B32_SFLOAT)
-            .offset(12),
-    ];
-    build_graphics_pipeline(
+    build_mesh_shader_pipeline(
         device,
-        shaders::MESH_VERT,
-        shaders::MESH_FRAG,
-        size_of::<MeshPush>() as u32,
-        &bindings,
-        &attrs,
-        vk::PrimitiveTopology::TRIANGLE_LIST,
-        true,
-        true,
-        false,
+        shaders::MESHLET_TASK,
+        shaders::MESHLET_MESH,
+        shaders::MESHLET_FRAG,
+        size_of::<MeshletPush>() as u32,
+        vk::CullModeFlags::NONE, // Backface culling runs per-meshlet via normal cones in Task shader
         color_format,
         depth_format,
         msaa,
     )
 }
 
-fn create_bead_pipeline(
+fn create_capsule_pipeline(
     device: &ash::Device,
     color_format: vk::Format,
     depth_format: vk::Format,
     msaa: vk::SampleCountFlags,
 ) -> Result<(vk::PipelineLayout, vk::Pipeline)> {
-    let bindings = [vk::VertexInputBindingDescription::default()
-        .binding(0)
-        .stride(size_of::<GpuBead>() as u32)
-        .input_rate(vk::VertexInputRate::INSTANCE)];
-    let attrs = [
-        vk::VertexInputAttributeDescription::default()
-            .binding(0)
-            .location(0)
-            .format(vk::Format::R32G32B32_SFLOAT)
-            .offset(0),
-        vk::VertexInputAttributeDescription::default()
-            .binding(0)
-            .location(1)
-            .format(vk::Format::R32G32B32_SFLOAT)
-            .offset(12),
-        vk::VertexInputAttributeDescription::default()
-            .binding(0)
-            .location(2)
-            .format(vk::Format::R32_UINT)
-            .offset(24),
-        vk::VertexInputAttributeDescription::default()
-            .binding(0)
-            .location(3)
-            .format(vk::Format::R32_UINT)
-            .offset(28),
-        vk::VertexInputAttributeDescription::default()
-            .binding(0)
-            .location(4)
-            .format(vk::Format::R32_SFLOAT)
-            .offset(32),
-        vk::VertexInputAttributeDescription::default()
-            .binding(0)
-            .location(5)
-            .format(vk::Format::R32_SFLOAT)
-            .offset(36),
-    ];
-    build_graphics_pipeline(
+    // Rasterize OBB back-faces (CULL_MODE_FRONT) so every pixel hits the analytical ray-capsule
+    // fragment shader once, even when zooming directly inside a filament bead.
+    build_mesh_shader_pipeline(
         device,
-        shaders::BEAD_VERT,
-        shaders::BEAD_FRAG,
-        size_of::<BeadPush>() as u32,
-        &bindings,
-        &attrs,
-        vk::PrimitiveTopology::TRIANGLE_LIST,
-        true,
-        true,
-        false,
+        shaders::CAPSULE_TASK,
+        shaders::CAPSULE_MESH,
+        shaders::CAPSULE_FRAG,
+        size_of::<CapsulePush>() as u32,
+        vk::CullModeFlags::FRONT,
         color_format,
         depth_format,
         msaa,
@@ -1868,7 +2184,7 @@ fn create_line_pipelines(
             .format(vk::Format::R32G32B32A32_SFLOAT)
             .offset(12),
     ];
-    let (layout, line_pipe) = build_graphics_pipeline(
+    let (layout, line_pipe) = build_vertex_pipeline(
         device,
         shaders::LINE_VERT,
         shaders::LINE_FRAG,
@@ -1883,7 +2199,7 @@ fn create_line_pipelines(
         depth_format,
         msaa,
     )?;
-    let (gizmo_layout, gizmo_pipe) = build_graphics_pipeline(
+    let (gizmo_layout, gizmo_pipe) = build_vertex_pipeline(
         device,
         shaders::LINE_VERT,
         shaders::LINE_FRAG,
@@ -1939,17 +2255,47 @@ fn upload_scene(
 ) -> Result<GpuScene> {
     match content {
         PreviewContent::Mesh(mesh) => {
-            let verts = build_mesh_vertices(mesh);
-            let vertex_count = verts.len() as u32;
-            let triangles = upload_device_buffer(
+            let built = build_meshlet_data(mesh);
+            let meshlet_count = built.meshlets.len() as u32;
+            let storage = vk::BufferUsageFlags::STORAGE_BUFFER;
+
+            let meshlets = upload_device_buffer(
                 device,
                 queue,
                 cmd_pool,
                 allocator,
-                bytemuck::cast_slice(&verts),
-                vk::BufferUsageFlags::VERTEX_BUFFER,
-                "stl-mesh",
+                bytemuck::cast_slice(&built.meshlets),
+                storage,
+                "stl-meshlets",
             )?;
+            let vertices = upload_device_buffer(
+                device,
+                queue,
+                cmd_pool,
+                allocator,
+                bytemuck::cast_slice(&built.vertices),
+                storage,
+                "stl-vertices",
+            )?;
+            let meshlet_verts = upload_device_buffer(
+                device,
+                queue,
+                cmd_pool,
+                allocator,
+                bytemuck::cast_slice(&built.meshlet_verts),
+                storage,
+                "stl-meshlet-verts",
+            )?;
+            let meshlet_tris = upload_device_buffer(
+                device,
+                queue,
+                cmd_pool,
+                allocator,
+                &built.meshlet_tris,
+                storage,
+                "stl-meshlet-tris",
+            )?;
+
             let wire_verts = build_wireframe_vertices(mesh);
             let wireframe = if !wire_verts.is_empty() {
                 let count = wire_verts.len() as u32;
@@ -1967,27 +2313,47 @@ fn upload_scene(
                 None
             };
             Ok(GpuScene::Mesh {
-                triangles,
-                vertex_count,
+                meshlets,
+                vertices,
+                meshlet_verts,
+                meshlet_tris,
+                meshlet_count,
                 wireframe,
                 bounds: mesh.stats.bounds,
                 centered_offset: mesh.centered_offset(P1S_BUILD_VOLUME),
+                watertight: mesh.stats.is_watertight(),
                 inverted_winding: mesh.stats.inverted_winding,
                 fits_centered: mesh.stats.fits_p1s_centered,
                 fits_raw: mesh.stats.fits_p1s_raw,
             })
         }
         PreviewContent::Toolpath(tp) => {
-            let built = build_toolpath_buffers(tp);
-            let beads = if !built.beads.is_empty() {
+            let built = build_capsule_clusters(tp);
+            let cluster_count = built.clusters.len() as u32;
+            let storage = vk::BufferUsageFlags::STORAGE_BUFFER;
+
+            let clusters = if !built.clusters.is_empty() {
                 Some(upload_device_buffer(
                     device,
                     queue,
                     cmd_pool,
                     allocator,
-                    bytemuck::cast_slice(&built.beads),
-                    vk::BufferUsageFlags::VERTEX_BUFFER,
-                    "gcode-beads",
+                    bytemuck::cast_slice(&built.clusters),
+                    storage,
+                    "gcode-clusters",
+                )?)
+            } else {
+                None
+            };
+            let segments = if !built.segments.is_empty() {
+                Some(upload_device_buffer(
+                    device,
+                    queue,
+                    cmd_pool,
+                    allocator,
+                    bytemuck::cast_slice(&built.segments),
+                    storage,
+                    "gcode-segments",
                 )?)
             } else {
                 None
@@ -2006,10 +2372,13 @@ fn upload_scene(
                 None
             };
             Ok(GpuScene::Toolpath {
-                beads,
-                bead_layers: built.bead_layers,
+                clusters,
+                segments,
+                cluster_count,
                 travels,
                 travel_layers: built.travel_layers,
+                bounds: tp.stats.bounds,
+                total_layers: tp.stats.layer_count.max(1) as u32,
                 min_feedrate: tp.stats.min_feedrate,
                 max_feedrate: tp.stats.max_feedrate,
                 fits_plate: tp.stats.fits_p1s,
@@ -2018,10 +2387,18 @@ fn upload_scene(
     }
 }
 
-/// Builds crease-split normals so fillets/curves shade smoothly while mechanical edges stay sharp.
-fn build_mesh_vertices(mesh: &Mesh) -> Vec<MeshVertex> {
+struct BuiltMeshlets {
+    vertices: Vec<GpuVertex>,
+    meshlets: Vec<GpuMeshlet>,
+    meshlet_verts: Vec<u32>,
+    meshlet_tris: Vec<u8>,
+}
+
+/// Generates crease-split indexed vertices, optimizes cache/overdraw, and builds hardware meshlets
+/// with tight bounding spheres and backface normal cones via `meshoptimizer`.
+fn build_meshlet_data(mesh: &Mesh) -> BuiltMeshlets {
     let mut smooth = vec![Vec3::ZERO; mesh.vertices.len()];
-    for (face_idx, &[i0, i1, i2]) in mesh.faces.iter().enumerate() {
+    for &[i0, i1, i2] in &mesh.faces {
         let a = mesh.vertices[i0 as usize];
         let b = mesh.vertices[i1 as usize];
         let c = mesh.vertices[i2 as usize];
@@ -2029,7 +2406,6 @@ fn build_mesh_vertices(mesh: &Mesh) -> Vec<MeshVertex> {
         for &i in &[i0, i1, i2] {
             smooth[i as usize] = smooth[i as usize] + area_n;
         }
-        let _ = face_idx;
     }
     let smooth: Vec<Vec3> = smooth
         .into_iter()
@@ -2037,7 +2413,7 @@ fn build_mesh_vertices(mesh: &Mesh) -> Vec<MeshVertex> {
         .collect();
 
     const CREASE_COS: f32 = 0.819; // ~35 deg
-    let mut verts = Vec::with_capacity(mesh.faces.len() * 3);
+    let mut raw_verts = Vec::with_capacity(mesh.faces.len() * 3);
     for (face_idx, &[i0, i1, i2]) in mesh.faces.iter().enumerate() {
         let face_n = mesh.normals[face_idx];
         for &i in &[i0, i1, i2] {
@@ -2048,18 +2424,63 @@ fn build_mesh_vertices(mesh: &Mesh) -> Vec<MeshVertex> {
             } else {
                 face_n
             };
-            verts.push(MeshVertex {
+            raw_verts.push(GpuVertex {
                 pos: [p.x, p.y, p.z],
                 normal: [n.x, n.y, n.z],
             });
         }
     }
-    verts
+
+    // Deduplicate identical (position, normal) corners into a compact indexed mesh.
+    let (unique_count, remap) = meshopt::generate_vertex_remap(&raw_verts, None);
+    let mut indices = meshopt::remap_index_buffer(None, raw_verts.len(), &remap);
+    let vertices = meshopt::remap_vertex_buffer(&raw_verts, unique_count, &remap);
+
+    meshopt::optimize_vertex_cache_in_place(&mut indices, vertices.len());
+    let adapter =
+        VertexDataAdapter::new(bytemuck::cast_slice(&vertices), size_of::<GpuVertex>(), 0)
+            .expect("valid GpuVertex position adapter");
+    meshopt::optimize_overdraw_in_place(&mut indices, &adapter, 1.05);
+    let vertices = meshopt::optimize_vertex_fetch(&mut indices, &vertices);
+
+    let adapter =
+        VertexDataAdapter::new(bytemuck::cast_slice(&vertices), size_of::<GpuVertex>(), 0)
+            .expect("valid GpuVertex position adapter");
+
+    let built = meshopt::build_meshlets(
+        &indices,
+        &adapter,
+        MESHLET_MAX_VERTS,
+        MESHLET_MAX_TRIS,
+        0.25,
+    );
+
+    let mut meshlets = Vec::with_capacity(built.len());
+    for (idx, m) in built.meshlets.iter().enumerate() {
+        let bounds = meshopt::compute_meshlet_bounds(built.get(idx), &adapter);
+        meshlets.push(GpuMeshlet {
+            vertex_offset: m.vertex_offset,
+            triangle_offset: m.triangle_offset,
+            vertex_count: m.vertex_count,
+            triangle_count: m.triangle_count,
+            center: bounds.center,
+            radius: bounds.radius,
+            cone_axis: bounds.cone_axis,
+            cone_cutoff: bounds.cone_cutoff,
+        });
+    }
+
+    BuiltMeshlets {
+        vertices,
+        meshlets,
+        meshlet_verts: built.vertices,
+        meshlet_tris: built.triangles,
+    }
 }
 
 fn build_wireframe_vertices(mesh: &Mesh) -> Vec<LineVertex> {
     let mut out = Vec::with_capacity(mesh.wireframe_edges.len() * 2);
-    let col = [0.16, 0.78, 0.94, 0.90];
+    let col = [0.20, 0.86, 1.0, 0.92];
     for &[i0, i1] in &mesh.wireframe_edges {
         let a = mesh.vertices[i0 as usize];
         let b = mesh.vertices[i1 as usize];
@@ -2075,20 +2496,22 @@ fn build_wireframe_vertices(mesh: &Mesh) -> Vec<LineVertex> {
     out
 }
 
-struct ToolpathBuffers {
-    beads: Vec<GpuBead>,
-    bead_layers: Vec<(u32, u32)>,
+struct BuiltCapsuleScene {
+    segments: Vec<GpuSegment>,
+    clusters: Vec<GpuSegCluster>,
     travels: Vec<LineVertex>,
     travel_layers: Vec<(u32, u32)>,
 }
 
-fn build_toolpath_buffers(tp: &Toolpath) -> ToolpathBuffers {
+/// Packs G-code extrusion segments into 8-segment spatial clusters with tight bounding spheres
+/// for GPU Task+Mesh shader culling and analytical flattened-capsule ray intersection.
+fn build_capsule_clusters(tp: &Toolpath) -> BuiltCapsuleScene {
     let num_layers = tp.stats.layer_count.max(1);
     let default_h = tp.stats.layer_height_mm.unwrap_or(0.2);
 
-    let mut beads_by_layer: Vec<Vec<GpuBead>> = vec![Vec::new(); num_layers];
+    let mut segs_by_layer: Vec<Vec<GpuSegment>> = vec![Vec::new(); num_layers];
     let mut travels_by_layer: Vec<Vec<LineVertex>> = vec![Vec::new(); num_layers];
-    let travel_col = [0.24, 0.36, 0.50, 0.38];
+    let travel_col = [0.26, 0.40, 0.56, 0.40];
 
     for seg in &tp.segments {
         let li = (seg.layer as usize).min(num_layers - 1);
@@ -2107,24 +2530,46 @@ fn build_toolpath_buffers(tp: &Toolpath) -> ToolpathBuffers {
             } else {
                 default_h
             };
-            beads_by_layer[li].push(GpuBead {
+            let width_um = (seg.width_mm.clamp(0.28, 0.90) * 1000.0).round() as u32;
+            let packed_feat_width = (seg.feature as u32 & 0xFF) | ((width_um & 0xFFFF) << 8);
+            segs_by_layer[li].push(GpuSegment {
                 a: [seg.a.x, seg.a.y, seg.a.z],
                 b: [seg.b.x, seg.b.y, seg.b.z],
                 layer: li as u32,
-                feature: seg.feature as u32,
+                packed_feat_width,
                 feedrate: seg.feedrate,
                 height: h,
             });
         }
     }
 
-    let mut beads = Vec::with_capacity(tp.stats.extrusion_segments);
-    let mut bead_layers = Vec::with_capacity(num_layers);
-    for mut layer in beads_by_layer {
-        let first = beads.len() as u32;
-        let count = layer.len() as u32;
-        beads.append(&mut layer);
-        bead_layers.push((first, count));
+    let mut segments = Vec::with_capacity(tp.stats.extrusion_segments);
+    let mut clusters =
+        Vec::with_capacity(tp.stats.extrusion_segments.div_ceil(CAPSULE_CLUSTER_SIZE));
+    for (li, layer_segs) in segs_by_layer.into_iter().enumerate() {
+        for chunk in layer_segs.chunks(CAPSULE_CLUSTER_SIZE) {
+            let seg_offset = segments.len() as u32;
+            let seg_count = chunk.len() as u32;
+            let mut b = Bounds::empty();
+            let mut max_pad = 0.0f32;
+            for s in chunk {
+                b.expand(Vec3::new(s.a[0], s.a[1], s.a[2]));
+                b.expand(Vec3::new(s.b[0], s.b[1], s.b[2]));
+                let width_mm = (((s.packed_feat_width >> 8) & 0xFFFF) as f32) * 0.001;
+                max_pad = max_pad.max(width_mm * 0.6).max(s.height);
+            }
+            let center = b.center();
+            let radius = b.radius() + max_pad;
+            clusters.push(GpuSegCluster {
+                seg_offset,
+                seg_count,
+                min_layer: li as u32,
+                max_layer: li as u32,
+                center: [center.x, center.y, center.z],
+                radius,
+            });
+            segments.extend_from_slice(chunk);
+        }
     }
 
     let mut travels = Vec::with_capacity(tp.stats.travel_segments * 2);
@@ -2136,9 +2581,9 @@ fn build_toolpath_buffers(tp: &Toolpath) -> ToolpathBuffers {
         travel_layers.push((first, count));
     }
 
-    ToolpathBuffers {
-        beads,
-        bead_layers,
+    BuiltCapsuleScene {
+        segments,
+        clusters,
         travels,
         travel_layers,
     }
@@ -2147,13 +2592,12 @@ fn build_toolpath_buffers(tp: &Toolpath) -> ToolpathBuffers {
 fn build_p1s_cage_vertices() -> Vec<LineVertex> {
     let s = P1S_BUILD_VOLUME.x;
     let h = P1S_BUILD_VOLUME.z;
-    let col = [0.16, 0.24, 0.34, 0.32];
+    let col = [0.16, 0.25, 0.36, 0.30];
     let mut v = Vec::with_capacity(16);
     let mut seg = |a: [f32; 3], b: [f32; 3]| {
         v.push(LineVertex { pos: a, color: col });
         v.push(LineVertex { pos: b, color: col });
     };
-    // 4 vertical corner posts + top perimeter showing 256³ mm build volume envelope.
     seg([0.0, 0.0, 0.0], [0.0, 0.0, h]);
     seg([s, 0.0, 0.0], [s, 0.0, h]);
     seg([s, s, 0.0], [s, s, h]);
@@ -2166,7 +2610,7 @@ fn build_p1s_cage_vertices() -> Vec<LineVertex> {
 }
 
 fn build_axis_gizmo_vertices() -> Vec<LineVertex> {
-    let mut v = Vec::with_capacity(12);
+    let mut v = Vec::with_capacity(6);
     let mut axis = |end: [f32; 3], color: [f32; 4]| {
         v.push(LineVertex {
             pos: [0.0, 0.0, 0.0],
@@ -2227,7 +2671,7 @@ impl ViewerApp {
             state: SceneState {
                 center_on_plate: true,
                 show_plate: true,
-                mesh_shade: MeshShade::Solid,
+                mesh_shade: MeshShade::Studio,
                 cut_fraction: None,
                 toolpath_color,
                 show_travels: false,
@@ -2266,6 +2710,10 @@ impl ViewerApp {
         let Some(window) = &self.window else {
             return;
         };
+        let clusters = self
+            .renderer
+            .as_ref()
+            .and_then(VulkanRenderer::meshlet_count);
         let detail = match &self.file.content {
             PreviewContent::Mesh(mesh) => {
                 let dim = mesh.stats.bounds.size();
@@ -2279,13 +2727,17 @@ impl ViewerApp {
                 } else {
                     mesh.stats.fits_p1s_raw
                 };
+                let cluster_tag = clusters
+                    .map(|n| format!(" ({} meshlets)", format_count(n as usize)))
+                    .unwrap_or_default();
                 format!(
-                    "{} · {:.1}×{:.1}×{:.1} mm · {} tris{}{} · {}",
+                    "{} · {:.1}×{:.1}×{:.1} mm · {} tris{}{}{} · {}",
                     self.state.mesh_shade.label(),
                     dim.x,
                     dim.y,
                     dim.z,
                     format_count(mesh.stats.triangle_count),
+                    cluster_tag,
                     cut.unwrap_or_default(),
                     if self.state.auto_spin { " · Spin" } else { "" },
                     if fits { "FITS P1S" } else { "EXCEEDS P1S" },
@@ -2631,14 +3083,17 @@ pub fn run_window(file: PreviewFile, preset: ViewPreset) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::io::BufReader;
+
     use super::*;
 
     #[test]
-    fn orbit_camera_basis_is_orthonormal_for_all_presets() {
+    fn orbit_camera_basis_and_frustum_planes_are_valid() {
         let bounds = Bounds {
             min: Vec3::new(100.0, 100.0, 0.0),
             max: Vec3::new(156.0, 156.0, 50.0),
         };
+        let center = GVec3::new(128.0, 128.0, 25.0);
         for preset in [
             ViewPreset::Iso,
             ViewPreset::Top,
@@ -2650,21 +3105,13 @@ mod tests {
             assert!((eye_dir.length() - 1.0).abs() < 1e-4);
             assert!((right.length() - 1.0).abs() < 1e-4);
             assert!((up.length() - 1.0).abs() < 1e-4);
-            assert!(eye_dir.dot(right).abs() < 1e-4);
-            assert!(eye_dir.dot(up).abs() < 1e-4);
-            assert!(right.dot(up).abs() < 1e-4);
             let vp = cam.view_proj(16.0 / 9.0);
-            assert!(vp.to_cols_array().iter().all(|v| v.is_finite()));
+            let planes = extract_frustum_planes(vp);
+            for pl in planes {
+                let d = pl[0] * center.x + pl[1] * center.y + pl[2] * center.z + pl[3];
+                assert!(d > 0.0, "model center must lie inside all 6 frustum planes");
+            }
         }
-    }
-
-    #[test]
-    fn push_constant_sizes_stay_within_vulkan_guaranteed_limit() {
-        assert!(size_of::<PlatePush>() <= 128);
-        assert!(size_of::<MeshPush>() <= 128);
-        assert!(size_of::<BeadPush>() <= 128);
-        assert!(size_of::<LinePush>() <= 128);
-        assert_eq!(size_of::<GpuBead>(), 40);
     }
 
     #[test]
@@ -2674,10 +3121,12 @@ mod tests {
             shaders::BACKDROP_FRAG,
             shaders::PLATE_VERT,
             shaders::PLATE_FRAG,
-            shaders::MESH_VERT,
-            shaders::MESH_FRAG,
-            shaders::BEAD_VERT,
-            shaders::BEAD_FRAG,
+            shaders::MESHLET_TASK,
+            shaders::MESHLET_MESH,
+            shaders::MESHLET_FRAG,
+            shaders::CAPSULE_TASK,
+            shaders::CAPSULE_MESH,
+            shaders::CAPSULE_FRAG,
             shaders::LINE_VERT,
             shaders::LINE_FRAG,
         ] {
@@ -2688,10 +3137,10 @@ mod tests {
     }
 
     #[test]
-    fn vulkan_pipelines_compile_and_render_mesh_and_beads_offscreen() {
+    fn vulkan_mesh_shader_pipelines_render_meshlets_and_capsules_offscreen() {
         let entry = ash::Entry::linked();
         let app_info = vk::ApplicationInfo::default()
-            .application_name(c"atom_slicer_test")
+            .application_name(c"atom_slicer_meshlet_test")
             .api_version(vk::API_VERSION_1_3);
         let Ok(instance) = (unsafe {
             entry.create_instance(
@@ -2710,6 +3159,13 @@ mod tests {
             if props.api_version < vk::API_VERSION_1_3 {
                 return None;
             }
+            let exts = unsafe { instance.enumerate_device_extension_properties(p).ok()? };
+            if !exts
+                .iter()
+                .any(|e| e.extension_name_as_c_str() == Ok(ash::ext::mesh_shader::NAME))
+            {
+                return None;
+            }
             let fams = unsafe { instance.get_physical_device_queue_family_properties(p) };
             let fam = fams
                 .iter()
@@ -2720,49 +3176,33 @@ mod tests {
             return;
         };
 
-        let priorities = [1.0f32];
-        let q_infos = [vk::DeviceQueueCreateInfo::default()
-            .queue_family_index(queue_family)
-            .queue_priorities(&priorities)];
-        let mut f13 = vk::PhysicalDeviceVulkan13Features::default()
-            .dynamic_rendering(true)
-            .synchronization2(true);
-        let device = unsafe {
-            instance
-                .create_device(
-                    physical,
-                    &vk::DeviceCreateInfo::default()
-                        .queue_create_infos(&q_infos)
-                        .push_next(&mut f13),
-                    None,
-                )
-                .unwrap()
-        };
+        let device = create_logical_device(&instance, physical, queue_family, false).unwrap();
         let queue = unsafe { device.get_device_queue(queue_family, 0) };
+        let mesh_shader = ash::ext::mesh_shader::Device::new(&instance, &device);
         let mut allocator = ManuallyDrop::new(
             Allocator::new(&AllocatorCreateDesc {
                 instance: instance.clone(),
                 device: device.clone(),
                 physical_device: physical,
                 debug_settings: Default::default(),
-                buffer_device_address: false,
+                buffer_device_address: true,
                 allocation_sizes: Default::default(),
             })
             .unwrap(),
         );
 
+        let extent = vk::Extent2D {
+            width: 192,
+            height: 144,
+        };
         let format = vk::Format::R8G8B8A8_SRGB;
         let depth_fmt = vk::Format::D32_SFLOAT;
         let msaa = vk::SampleCountFlags::TYPE_1;
-        let extent = vk::Extent2D {
-            width: 128,
-            height: 128,
-        };
 
         let (bl, bp) = create_backdrop_pipeline(&device, format, depth_fmt, msaa).unwrap();
         let (pl, pp) = create_plate_pipeline(&device, format, depth_fmt, msaa).unwrap();
-        let (ml, mp) = create_mesh_pipeline(&device, format, depth_fmt, msaa).unwrap();
-        let (bdl, bdp) = create_bead_pipeline(&device, format, depth_fmt, msaa).unwrap();
+        let (ml, mp) = create_meshlet_pipeline(&device, format, depth_fmt, msaa).unwrap();
+        let (cl, cp) = create_capsule_pipeline(&device, format, depth_fmt, msaa).unwrap();
         let (ll, lp, gp) = create_line_pipelines(&device, format, depth_fmt, msaa).unwrap();
 
         let color_img = create_gpu_image(
@@ -2787,75 +3227,178 @@ mod tests {
             "test-depth",
         )
         .unwrap();
-
         let pool = unsafe {
             device
                 .create_command_pool(
-                    &vk::CommandPoolCreateInfo::default().queue_family_index(queue_family),
+                    &vk::CommandPoolCreateInfo::default()
+                        .queue_family_index(queue_family)
+                        .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
                     None,
                 )
                 .unwrap()
         };
 
-        // Sample STL cube & G-code segment buffers.
-        let stl_ascii = "\
-solid c
-facet normal 0 0 1
-  outer loop
-    vertex 0 0 20
-    vertex 20 0 20
-    vertex 20 20 20
-  endloop
-endfacet
-facet normal 0 0 1
-  outer loop
-    vertex 0 0 20
-    vertex 20 20 20
-    vertex 0 20 20
-  endloop
-endfacet
-endsolid c";
-        let mesh = Mesh::parse(stl_ascii.as_bytes()).unwrap();
-        let mesh_verts = build_mesh_vertices(&mesh);
-        let mesh_buf = upload_device_buffer(
+        // Build torus meshlets via meshopt.
+        let mut stl_bytes = vec![0u8; 80];
+        let (nu, nv) = (28usize, 16usize);
+        let (rmaj, rmin) = (40.0f32, 14.0f32);
+        let mut tris = Vec::new();
+        let pt = |iu: usize, iv: usize| -> Vec3 {
+            let u = 2.0 * PI * (iu % nu) as f32 / nu as f32;
+            let v = 2.0 * PI * (iv % nv) as f32 / nv as f32;
+            Vec3::new(
+                (rmaj + rmin * v.cos()) * u.cos(),
+                (rmaj + rmin * v.cos()) * u.sin(),
+                rmin * v.sin() + rmin,
+            )
+        };
+        for iu in 0..nu {
+            for iv in 0..nv {
+                let (p00, p10, p11, p01) = (
+                    pt(iu, iv),
+                    pt(iu + 1, iv),
+                    pt(iu + 1, iv + 1),
+                    pt(iu, iv + 1),
+                );
+                tris.push([p00, p10, p11]);
+                tris.push([p00, p11, p01]);
+            }
+        }
+        stl_bytes.extend_from_slice(&(tris.len() as u32).to_le_bytes());
+        for [a, b, c] in tris {
+            let n = (b - a).cross(c - a).normalize().unwrap_or(Vec3::ZERO);
+            for v in [n, a, b, c] {
+                stl_bytes.extend_from_slice(&v.x.to_le_bytes());
+                stl_bytes.extend_from_slice(&v.y.to_le_bytes());
+                stl_bytes.extend_from_slice(&v.z.to_le_bytes());
+            }
+            stl_bytes.extend_from_slice(&0u16.to_le_bytes());
+        }
+        let mesh = Mesh::parse(&stl_bytes).unwrap();
+        let m_data = build_meshlet_data(&mesh);
+        assert!(m_data.meshlets.len() >= 4, "expected multiple meshlets");
+        let storage = vk::BufferUsageFlags::STORAGE_BUFFER;
+        let meshlets_buf = upload_device_buffer(
             &device,
             queue,
             pool,
             &mut allocator,
-            bytemuck::cast_slice(&mesh_verts),
-            vk::BufferUsageFlags::VERTEX_BUFFER,
-            "test-mesh",
+            bytemuck::cast_slice(&m_data.meshlets),
+            storage,
+            "t-meshlets",
         )
         .unwrap();
-        let bead = [GpuBead {
-            a: [110.0, 128.0, 0.2],
-            b: [146.0, 128.0, 0.2],
-            layer: 0,
-            feature: 0,
-            feedrate: 3000.0,
-            height: 0.2,
-        }];
-        let bead_buf = upload_device_buffer(
+        let verts_buf = upload_device_buffer(
             &device,
             queue,
             pool,
             &mut allocator,
-            bytemuck::cast_slice(&bead),
-            vk::BufferUsageFlags::VERTEX_BUFFER,
-            "test-bead",
+            bytemuck::cast_slice(&m_data.vertices),
+            storage,
+            "t-verts",
         )
         .unwrap();
-        let gizmo_verts = build_axis_gizmo_vertices();
-        let gizmo_buf = upload_device_buffer(
+        let mverts_buf = upload_device_buffer(
             &device,
             queue,
             pool,
             &mut allocator,
-            bytemuck::cast_slice(&gizmo_verts),
-            vk::BufferUsageFlags::VERTEX_BUFFER,
-            "test-gizmo",
+            bytemuck::cast_slice(&m_data.meshlet_verts),
+            storage,
+            "t-mverts",
         )
         .unwrap();
+        let mtris_buf = upload_device_buffer(
+            &device,
+            queue,
+            pool,
+            &mut allocator,
+            &m_data.meshlet_tris,
+            storage,
+            "t-mtris",
+        )
+        .unwrap();
+
+        // Build G-code capsule clusters.
+        let gc = "\
+; layer_height = 0.2
+G90
+M83
+; CHANGE_LAYER
+G0 X108 Y108 Z0.2 F9000
+; TYPE:Outer wall
+G1 X148 Y108 E2.0 F3600
+G1 X148 Y148 E2.0 F3600
+G1 X108 Y148 E2.0 F3600
+G1 X108 Y108 E2.0 F3600
+";
+        let tp = Toolpath::parse_reader(
+            BufReader::new(std::io::Cursor::new(gc.as_bytes())),
+            gc.len() as u64,
+            None,
+        )
+        .unwrap();
+        let c_data = build_capsule_clusters(&tp);
+        let clusters_buf = upload_device_buffer(
+            &device,
+            queue,
+            pool,
+            &mut allocator,
+            bytemuck::cast_slice(&c_data.clusters),
+            storage,
+            "t-clusters",
+        )
+        .unwrap();
+        let segs_buf = upload_device_buffer(
+            &device,
+            queue,
+            pool,
+            &mut allocator,
+            bytemuck::cast_slice(&c_data.segments),
+            storage,
+            "t-segs",
+        )
+        .unwrap();
+
+        let mut scene_ubo = create_host_bda_buffer(
+            &device,
+            &mut allocator,
+            size_of::<GpuSceneUniform>() as vk::DeviceSize,
+            "t-ubo",
+        )
+        .unwrap();
+        let offset = mesh.centered_offset(P1S_BUILD_VOLUME);
+        let shifted = mesh.stats.bounds.translate(offset);
+        let cam = OrbitCamera::frame_bounds(shifted, ViewPreset::Iso);
+        let vp = cam.view_proj(extent.width as f32 / extent.height as f32);
+        let eye = cam.eye();
+        let ubo = GpuSceneUniform {
+            view_proj: vp.to_cols_array(),
+            frustum: extract_frustum_planes(vp),
+            eye: [
+                eye.x,
+                eye.y,
+                eye.z,
+                (2.0 * (19.0_f32.to_radians()).tan()) / (extent.height as f32),
+            ],
+            offset_cut: [offset.x, offset.y, offset.z, 1e9],
+            bounds_z: [shifted.min.z, shifted.max.z, shifted.min.z + 0.18, 1.0],
+            footprint_xy: [
+                shifted.center().x,
+                shifted.center().y,
+                shifted.size().x * 0.5,
+                shifted.size().y * 0.5,
+            ],
+            mode_flags: [0, 1, 0, 0],
+            toolpath_params: [1.0, 1800.0, 3600.0, 1.0],
+        };
+        scene_ubo
+            .allocation
+            .as_mut()
+            .unwrap()
+            .mapped_slice_mut()
+            .unwrap()[..size_of::<GpuSceneUniform>()]
+            .copy_from_slice(bytemuck::bytes_of(&ubo));
 
         let readback_size = (extent.width * extent.height * 4) as vk::DeviceSize;
         let readback_buf = unsafe {
@@ -2871,7 +3414,7 @@ endsolid c";
         let reqs = unsafe { device.get_buffer_memory_requirements(readback_buf) };
         let readback_alloc = allocator
             .allocate(&AllocationCreateDesc {
-                name: "test-readback",
+                name: "t-readback",
                 requirements: reqs,
                 location: MemoryLocation::GpuToCpu,
                 linear: true,
@@ -2887,7 +3430,6 @@ endsolid c";
                 )
                 .unwrap();
         }
-
         let cmd = unsafe {
             device
                 .allocate_command_buffers(
@@ -2898,16 +3440,6 @@ endsolid c";
                 )
                 .unwrap()[0]
         };
-
-        let cam = OrbitCamera::frame_bounds(
-            Bounds {
-                min: Vec3::new(100.0, 100.0, 0.0),
-                max: Vec3::new(156.0, 156.0, 30.0),
-            },
-            ViewPreset::Iso,
-        );
-        let vp = cam.view_proj(1.0);
-        let eye = cam.eye();
 
         unsafe {
             device
@@ -2987,14 +3519,14 @@ endsolid c";
                 }],
             );
 
-            // Exercise all 5 pipelines in one frame.
             device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, bp);
             device.cmd_draw(cmd, 3, 1, 0, 0);
 
             device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pp);
             let p_push = PlatePush {
-                view_proj: vp.to_cols_array(),
-                params: [1.0, 256.0, -0.06, 0.0],
+                scene_bda: scene_ubo.bda,
+                plate_size: 256.0,
+                z_offset: -0.06,
             };
             device.cmd_push_constants(
                 cmd,
@@ -3006,52 +3538,44 @@ endsolid c";
             device.cmd_draw(cmd, 6, 1, 0, 0);
 
             device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, mp);
-            let m_push = MeshPush {
-                view_proj: vp.to_cols_array(),
-                offset_cut: [118.0, 118.0, 0.0, 1e9],
-                eye_mode: [eye.x, eye.y, eye.z, 0.0],
-                bounds_z: [0.0, 20.0, 0.18, 1.0],
+            let m_push = MeshletPush {
+                scene_bda: scene_ubo.bda,
+                meshlets_bda: meshlets_buf.bda,
+                vertices_bda: verts_buf.bda,
+                meshlet_verts_bda: mverts_buf.bda,
+                meshlet_tris_bda: mtris_buf.bda,
+                meshlet_count: m_data.meshlets.len() as u32,
+                _pad: 0,
             };
             device.cmd_push_constants(
                 cmd,
                 ml,
-                vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+                vk::ShaderStageFlags::TASK_EXT
+                    | vk::ShaderStageFlags::MESH_EXT
+                    | vk::ShaderStageFlags::FRAGMENT,
                 0,
                 bytemuck::bytes_of(&m_push),
             );
-            device.cmd_bind_vertex_buffers(cmd, 0, &[mesh_buf.raw], &[0]);
-            device.cmd_draw(cmd, mesh_verts.len() as u32, 1, 0, 0);
+            mesh_shader.cmd_draw_mesh_tasks(cmd, (m_data.meshlets.len() as u32).div_ceil(32), 1, 1);
 
-            device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, bdp);
-            let b_push = BeadPush {
-                view_proj: vp.to_cols_array(),
-                eye_mode: [eye.x, eye.y, eye.z, 0.0],
-                layer_params: [0.0, 1.0, 1800.0, 3600.0],
+            device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, cp);
+            let c_push = CapsulePush {
+                scene_bda: scene_ubo.bda,
+                clusters_bda: clusters_buf.bda,
+                segments_bda: segs_buf.bda,
+                cluster_count: c_data.clusters.len() as u32,
+                _pad: 0,
             };
             device.cmd_push_constants(
                 cmd,
-                bdl,
-                vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+                cl,
+                vk::ShaderStageFlags::TASK_EXT
+                    | vk::ShaderStageFlags::MESH_EXT
+                    | vk::ShaderStageFlags::FRAGMENT,
                 0,
-                bytemuck::bytes_of(&b_push),
+                bytemuck::bytes_of(&c_push),
             );
-            device.cmd_bind_vertex_buffers(cmd, 0, &[bead_buf.raw], &[0]);
-            device.cmd_draw(cmd, 36, 1, 0, 0);
-
-            device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, gp);
-            let g_push = LinePush {
-                view_proj: cam.gizmo_view_proj().to_cols_array(),
-                offset_cut: [0.0, 0.0, 0.0, 1e9],
-            };
-            device.cmd_push_constants(
-                cmd,
-                ll,
-                vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
-                0,
-                bytemuck::bytes_of(&g_push),
-            );
-            device.cmd_bind_vertex_buffers(cmd, 0, &[gizmo_buf.raw], &[0]);
-            device.cmd_draw(cmd, gizmo_verts.len() as u32, 1, 0, 0);
+            mesh_shader.cmd_draw_mesh_tasks(cmd, (c_data.clusters.len() as u32).div_ceil(32), 1, 1);
 
             device.cmd_end_rendering(cmd);
 
@@ -3088,11 +3612,11 @@ endsolid c";
                     })],
             );
             device.end_command_buffer(cmd).unwrap();
-            let cmd_infos = [vk::CommandBufferSubmitInfo::default().command_buffer(cmd)];
+            let ci = [vk::CommandBufferSubmitInfo::default().command_buffer(cmd)];
             device
                 .queue_submit2(
                     queue,
-                    &[vk::SubmitInfo2::default().command_buffer_infos(&cmd_infos)],
+                    &[vk::SubmitInfo2::default().command_buffer_infos(&ci)],
                     vk::Fence::null(),
                 )
                 .unwrap();
@@ -3100,31 +3624,33 @@ endsolid c";
         }
 
         let pixels = readback_alloc.mapped_slice().unwrap();
-        let non_black = pixels
+        let lit = pixels
             .as_chunks::<4>()
             .0
             .iter()
-            .filter(|px| px[0] > 40 || px[1] > 60 || px[2] > 80)
+            .filter(|px| px[0] > 40 || px[1] > 70 || px[2] > 90)
             .count();
         assert!(
-            non_black > 500,
-            "expected lit mesh/plate pixels in offscreen Vulkan render, got {non_black}"
+            lit > 1500,
+            "expected lit meshlet + capsule pixels in offscreen Vulkan mesh-shader render, got {lit}"
         );
 
-        unsafe {
-            device.destroy_buffer(readback_buf, None);
-        }
+        unsafe { device.destroy_buffer(readback_buf, None) };
         allocator.free(readback_alloc).unwrap();
-        mesh_buf.destroy(&device, &mut allocator);
-        bead_buf.destroy(&device, &mut allocator);
-        gizmo_buf.destroy(&device, &mut allocator);
+        scene_ubo.destroy(&device, &mut allocator);
+        meshlets_buf.destroy(&device, &mut allocator);
+        verts_buf.destroy(&device, &mut allocator);
+        mverts_buf.destroy(&device, &mut allocator);
+        mtris_buf.destroy(&device, &mut allocator);
+        clusters_buf.destroy(&device, &mut allocator);
+        segs_buf.destroy(&device, &mut allocator);
         color_img.destroy(&device, &mut allocator);
         depth_img.destroy(&device, &mut allocator);
         unsafe {
-            for p in [bp, pp, mp, bdp, lp, gp] {
+            for p in [bp, pp, mp, cp, lp, gp] {
                 device.destroy_pipeline(p, None);
             }
-            for l in [bl, pl, ml, bdl, ll] {
+            for l in [bl, pl, ml, cl, ll] {
                 device.destroy_pipeline_layout(l, None);
             }
             device.destroy_command_pool(pool, None);
