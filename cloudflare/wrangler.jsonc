@@ -1,0 +1,13 @@
+{
+  "name": "atom-slicer",
+  "main": "src/index.js",
+  "compatibility_date": "2026-12-16",
+  "workers_dev": true,
+  "vpc_services": [
+    {
+      "binding": "ATOM_SLICER",
+      "service_id": "01a28dea-d0b5-7a53-a629-6137c2fcc6c8",
+      "remote": true
+    }
+  ]
+}
