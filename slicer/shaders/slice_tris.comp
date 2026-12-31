@@ -1,0 +1,131 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+struct GpuTri {
+    vec4 a;
+    vec4 b;
+    vec4 c;
+};
+
+struct GpuSeg {
+    uint layer_idx;
+    float ax;
+    float ay;
+    float bx;
+    float by;
+};
+
+layout(buffer_reference, scalar) readonly buffer TriBuf {
+    GpuTri tris[];
+};
+
+layout(buffer_reference, scalar) readonly buffer ZBuf {
+    float z_planes[];
+};
+
+layout(buffer_reference, scalar) writeonly buffer SegBuf {
+    GpuSeg segs[];
+};
+
+layout(buffer_reference, scalar) buffer CounterBuf {
+    uint count;
+};
+
+layout(push_constant, scalar) uniform Push {
+    uint64_t tris_bda;
+    uint64_t z_bda;
+    uint64_t segs_bda;
+    uint64_t counter_bda;
+    uint tri_count;
+    uint layer_count;
+    uint max_segs;
+    uint _pad;
+} pc;
+
+vec2 lerp_xy(vec3 u, vec3 v, float z) {
+    float dz = v.z - u.z;
+    float t = abs(dz) > 1e-7 ? clamp((z - u.z) / dz, 0.0, 1.0) : 0.0;
+    return mix(u.xy, v.xy, t);
+}
+
+void main() {
+    uint tid = gl_GlobalInvocationID.x;
+    if (tid >= pc.tri_count || pc.layer_count == 0u) {
+        return;
+    }
+
+    TriBuf tb = TriBuf(pc.tris_bda);
+    ZBuf zb = ZBuf(pc.z_bda);
+    SegBuf sb = SegBuf(pc.segs_bda);
+    CounterBuf cb = CounterBuf(pc.counter_bda);
+
+    vec3 a = tb.tris[tid].a.xyz;
+    vec3 b = tb.tris[tid].b.xyz;
+    vec3 c = tb.tris[tid].c.xyz;
+
+    float z_min = min(a.z, min(b.z, c.z));
+    float z_max = max(a.z, max(b.z, c.z));
+    if (z_max - z_min < 1e-6) {
+        return;
+    }
+    if (z_max < zb.z_planes[0] || z_min > zb.z_planes[pc.layer_count - 1u]) {
+        return;
+    }
+
+    // Binary search for first layer with z_plane >= z_min
+    uint lo = 0u;
+    uint hi = pc.layer_count;
+    while (lo < hi) {
+        uint mid = (lo + hi) >> 1u;
+        if (zb.z_planes[mid] < z_min) {
+            lo = mid + 1u;
+        } else {
+            hi = mid;
+        }
+    }
+
+    for (uint li = lo; li < pc.layer_count; ++li) {
+        float z = zb.z_planes[li];
+        if (z > z_max) {
+            break;
+        }
+
+        bool ba = a.z < z;
+        bool bb = b.z < z;
+        bool bc = c.z < z;
+        uint below = uint(ba) + uint(bb) + uint(bc);
+        if (below == 0u || below == 3u) {
+            continue;
+        }
+
+        vec2 p;
+        vec2 q;
+        if (below == 1u) {
+            vec3 v0 = ba ? a : (bb ? b : c);
+            vec3 v1 = ba ? b : (bb ? c : a);
+            vec3 v2 = ba ? c : (bb ? a : b);
+            p = lerp_xy(v0, v2, z);
+            q = lerp_xy(v0, v1, z);
+        } else {
+            vec3 v0 = (!ba) ? a : ((!bb) ? b : c);
+            vec3 v1 = (!ba) ? b : ((!bb) ? c : a);
+            vec3 v2 = (!ba) ? c : ((!bb) ? a : b);
+            p = lerp_xy(v0, v1, z);
+            q = lerp_xy(v0, v2, z);
+        }
+
+        vec2 d = q - p;
+        if (dot(d, d) < 1e-10) {
+            continue;
+        }
+
+        uint slot = atomicAdd(cb.count, 1u);
+        if (slot < pc.max_segs) {
+            sb.segs[slot] = GpuSeg(li, p.x, p.y, q.x, q.y);
+        }
+    }
+}

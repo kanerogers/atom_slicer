@@ -1,0 +1,19 @@
+[package]
+name = "printer"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+format.workspace = true
+geom.workspace = true
+getrandom.workspace = true
+rustls.workspace = true
+rustls-webpki.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml_ng.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+x509-parser.workspace = true
+zip.workspace = true

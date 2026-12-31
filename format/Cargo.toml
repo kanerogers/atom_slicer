@@ -1,0 +1,15 @@
+[package]
+name = "format"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+flate2.workspace = true
+geom.workspace = true
+getrandom.workspace = true
+md5.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+zip.workspace = true

@@ -1,0 +1,16 @@
+[package]
+name = "render"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+ash.workspace = true
+bytemuck.workspace = true
+clap.workspace = true
+format.workspace = true
+geom.workspace = true
+glam.workspace = true
+gpu-allocator.workspace = true
+meshopt.workspace = true
+winit.workspace = true

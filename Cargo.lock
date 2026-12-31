@@ -195,32 +195,18 @@ name = "atom_slicer"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "ash",
- "axum",
- "bytemuck",
  "clap",
+ "format",
+ "geom",
  "getrandom 0.4.3",
- "glam",
- "gpu-allocator",
- "hyper",
- "hyper-util",
- "md5",
- "meshopt",
+ "printer",
+ "profile",
  "ratatui",
- "rcgen",
- "rustls",
- "rustls-webpki",
- "serde",
+ "render",
  "serde_json",
- "serde_yaml_ng",
+ "slicer",
  "tempfile",
- "tokio",
- "tokio-rustls",
- "tokio-stream",
- "tower",
- "winit",
- "x509-parser",
- "zip",
+ "web",
 ]
 
 [[package]]
@@ -856,6 +842,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "format"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "flate2",
+ "geom",
+ "getrandom 0.4.3",
+ "md5",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "zip",
+]
+
+[[package]]
 name = "fs_extra"
 version = "1.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -899,6 +900,10 @@ dependencies = [
  "pin-project-lite",
  "slab",
 ]
+
+[[package]]
+name = "geom"
+version = "0.1.0"
 
 [[package]]
 name = "gethostname"
@@ -1879,6 +1884,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e8cf8e6a8aa66ce33f63993ffc4ea4271eb5b0530a9002db8455ea6050c77bfa"
 
 [[package]]
+name = "printer"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "format",
+ "geom",
+ "getrandom 0.4.3",
+ "rustls",
+ "rustls-webpki",
+ "serde",
+ "serde_json",
+ "serde_yaml_ng",
+ "tempfile",
+ "tokio",
+ "x509-parser",
+ "zip",
+]
+
+[[package]]
 name = "proc-macro-crate"
 version = "3.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1894,6 +1918,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
 dependencies = [
  "unicode-ident",
+]
+
+[[package]]
+name = "profile"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
+ "serde_yaml_ng",
 ]
 
 [[package]]
@@ -2036,6 +2070,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "580c875845b41ecb1564ad1ae4703044cef774145e3d7a94dc2b3fa7c97868fd"
 dependencies = [
  "bitflags 2.13.2",
+]
+
+[[package]]
+name = "render"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "ash",
+ "bytemuck",
+ "clap",
+ "format",
+ "geom",
+ "glam",
+ "gpu-allocator",
+ "meshopt",
+ "winit",
 ]
 
 [[package]]
@@ -2321,6 +2371,21 @@ name = "slab"
 version = "0.4.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
+
+[[package]]
+name = "slicer"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "ash",
+ "bytemuck",
+ "format",
+ "geom",
+ "gpu-allocator",
+ "profile",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "smallvec"
@@ -2965,6 +3030,24 @@ dependencies = [
  "log",
  "once_cell",
  "pkg-config",
+]
+
+[[package]]
+name = "web"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "hyper",
+ "hyper-util",
+ "printer",
+ "rcgen",
+ "rustls",
+ "serde_json",
+ "tokio",
+ "tokio-rustls",
+ "tokio-stream",
+ "tower",
 ]
 
 [[package]]
