@@ -167,6 +167,14 @@ pub(crate) fn create_logical_device(
     if with_swapchain {
         device_exts.push(ash::khr::swapchain::NAME.as_ptr());
     }
+    let avail_exts =
+        unsafe { instance.enumerate_device_extension_properties(physical) }.unwrap_or_default();
+    if avail_exts
+        .iter()
+        .any(|e| e.extension_name_as_c_str() == Ok(ash::khr::portability_subset::NAME))
+    {
+        device_exts.push(ash::khr::portability_subset::NAME.as_ptr());
+    }
 
     let core = vk::PhysicalDeviceFeatures::default().shader_int64(true);
     let mut f12 = vk::PhysicalDeviceVulkan12Features::default()

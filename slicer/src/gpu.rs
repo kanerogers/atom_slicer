@@ -101,7 +101,21 @@ impl GpuSlicer {
             .application_name(c"atom_slicer_compute")
             .engine_name(c"atom_slicer")
             .api_version(vk::API_VERSION_1_3);
-        let inst_info = vk::InstanceCreateInfo::default().application_info(&app_info);
+        let avail_inst_exts =
+            unsafe { entry.enumerate_instance_extension_properties(None) }.unwrap_or_default();
+        let has_portability_enum = avail_inst_exts
+            .iter()
+            .any(|e| e.extension_name_as_c_str() == Ok(ash::khr::portability_enumeration::NAME));
+        let mut inst_exts = Vec::new();
+        let mut inst_flags = vk::InstanceCreateFlags::empty();
+        if has_portability_enum {
+            inst_exts.push(ash::khr::portability_enumeration::NAME.as_ptr());
+            inst_flags |= vk::InstanceCreateFlags::ENUMERATE_PORTABILITY_KHR;
+        }
+        let inst_info = vk::InstanceCreateInfo::default()
+            .application_info(&app_info)
+            .enabled_extension_names(&inst_exts)
+            .flags(inst_flags);
         let instance = unsafe { entry.create_instance(&inst_info, None) }
             .context("create headless Vulkan 1.3 instance")?;
 
@@ -143,6 +157,16 @@ impl GpuSlicer {
         let (_, physical, queue_family, device_name) =
             picked.ok_or_else(|| anyhow!("no Vulkan 1.3 compute GPU with BDA available"))?;
 
+        let dev_ext_props =
+            unsafe { instance.enumerate_device_extension_properties(physical) }.unwrap_or_default();
+        let mut dev_exts = Vec::new();
+        if dev_ext_props
+            .iter()
+            .any(|e| e.extension_name_as_c_str() == Ok(ash::khr::portability_subset::NAME))
+        {
+            dev_exts.push(ash::khr::portability_subset::NAME.as_ptr());
+        }
+
         let prios = [1.0f32];
         let qinfo = [vk::DeviceQueueCreateInfo::default()
             .queue_family_index(queue_family)
@@ -153,6 +177,7 @@ impl GpuSlicer {
         let mut v13 = vk::PhysicalDeviceVulkan13Features::default().synchronization2(true);
         let dinfo = vk::DeviceCreateInfo::default()
             .queue_create_infos(&qinfo)
+            .enabled_extension_names(&dev_exts)
             .push_next(&mut v12)
             .push_next(&mut v13);
         let device = unsafe { instance.create_device(physical, &dinfo, None) }
